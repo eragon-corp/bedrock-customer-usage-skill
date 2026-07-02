@@ -545,15 +545,15 @@ fields identity.arn as principal,
        requestMetadata.customer as customer,
        requestMetadata.usageOwner as usageOwner,
        requestMetadata.keyAlias as keyAlias,
-       input.inputTokenCount as inputTokens,
-       output.outputTokenCount as outputTokens,
-       input.cacheReadInputTokenCount as cacheReadTokens,
-       input.cacheWriteInputTokenCount as cacheWriteTokens
+       input.inputTokenCount as inTokens,
+       output.outputTokenCount as outTokens,
+       input.cacheReadInputTokenCount as cacheReadInTokens,
+       input.cacheWriteInputTokenCount as cacheWriteInTokens
 | stats count(*) as calls,
-        sum(inputTokens) as inputTokens,
-        sum(outputTokens) as outputTokens,
-        sum(cacheReadTokens) as cacheReadTokens,
-        sum(cacheWriteTokens) as cacheWriteTokens
+        sum(inTokens) as inputTokens,
+        sum(outTokens) as outputTokens,
+        sum(cacheReadInTokens) as cacheReadTokens,
+        sum(cacheWriteInTokens) as cacheWriteTokens
         by principal, customer, usageOwner, keyAlias, modelId
 | sort calls desc
 | limit $INVOCATION_LOG_LIMIT
