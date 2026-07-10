@@ -1,6 +1,6 @@
 ---
 name: bedrock-customer-usage
-description: Check customer-scoped AWS Bedrock cost and usage. Use when asked to inspect Bedrock spend, budget status, CloudTrail usage, Bedrock customer key activity, scoped IAM customer users, or a monthly Bedrock budget alert.
+description: Check customer-scoped AWS Bedrock and direct Anthropic cost and usage, inspect Bedrock IAM credentials, and produce bot-only Slack alerts. Use when asked about Bedrock spend, budget status, customer key activity, Anthropic Admin Usage/Cost API data, combined AI spend, or scheduled Slack cost alerts.
 ---
 
 # Bedrock Customer Usage
@@ -11,6 +11,12 @@ Run the bundled script first:
 
 ```bash
 bedrock-customer-usage/scripts/check_bedrock_customer_usage.sh --hours 24
+```
+
+Preview a combined AWS Bedrock and Anthropic report without sending Slack:
+
+```bash
+bedrock-customer-usage/scripts/ai_usage_alert.py --slack-mode never --output json
 ```
 
 Use a longer CloudTrail window when needed:
@@ -31,6 +37,7 @@ bedrock-customer-usage/scripts/check_bedrock_customer_usage.sh --hours 168
 - Key creation: `scripts/create_bedrock_customer_key.sh` creates one IAM user per credential and tags it for future customer-level and key-level cost attribution. It supports AWS access keys by default and Bedrock bearer API keys with `--credential-type bearer`.
 - Operator smoke test: `scripts/smoke_bedrock_customer_operator.sh` creates a temporary user/credential, verifies Bedrock access, disables and deletes the temporary credential, and tries to clean up the temporary user.
 - Key disable: `scripts/disable_bedrock_customer_key.sh` disables one AWS access key or Bedrock service-specific credential after verifying it belongs to the configured customer path.
+- Combined alert: `scripts/ai_usage_alert.py` calls AWS Budget and IAM APIs plus Anthropic Admin Usage/Cost APIs, normalizes both snapshots, formats Slack Block Kit, and optionally posts with a Slack bot token.
 
 ## Credentials
 
@@ -45,6 +52,13 @@ The scripts auto-load shared configuration from the first file that exists:
 - `bedrock-customer-usage/config.env`
 
 Never print full `AWS_SECRET_ACCESS_KEY` or `AWS_BEARER_TOKEN_BEDROCK` values. Mask access key ids unless the user explicitly needs an exact id for AWS lookup.
+
+For direct Anthropic reporting, set `ANTHROPIC_ADMIN_API_KEY` to an Admin API
+key. Do not use a normal Claude inference key. Keep the key in the scheduler's
+secret store or environment and never print it.
+
+For Slack delivery, set `SLACK_BOT_TOKEN` and pass `--channel`. The combined
+alert accepts only `xoxb-` bot tokens and does not fall back to a user token.
 
 Minimum create-key permissions for the default inline-policy path are:
 `iam:CreateUser`, `iam:TagUser`, `iam:PutUserPolicy`, `iam:CreateAccessKey`, `iam:UpdateAccessKey`, `iam:DeleteAccessKey`, `iam:GetUser`, `iam:ListUsers`, `iam:ListAccessKeys`, and `iam:ListUserTags`, scoped to the configured customer path.
@@ -63,6 +77,58 @@ Usage checks need only the read-only services that are enabled in the account: B
 - If the user asks for exact customer cost by key, say that the clean path is the customer Budget tag filter plus CloudTrail usage, not raw `ce:GetCostAndUsage`.
 - If a customer-scoped Billing View ARN is configured, the operator may query Cost Explorer through that view only.
 - The operator should be able to view only the customer Budget alert and the scoped Billing View, not broad Cost Explorer data.
+
+## Combined API Alert Workflow
+
+Use the combined script for cron and scheduler automation. Run the script
+directly; do not schedule a prompt that asks an agent to invoke the skill.
+
+Dry-run the full collection and inspect the normalized JSON and generated Slack
+blocks:
+
+```bash
+BEDROCK_USAGE_OPERATOR_CREDENTIALS=/secure/path/operator.env \
+ANTHROPIC_ADMIN_API_KEY=... \
+bedrock-customer-usage/scripts/ai_usage_alert.py \
+  --slack-mode never \
+  --output json
+```
+
+Send every report:
+
+```bash
+SLACK_BOT_TOKEN=xoxb-... \
+bedrock-customer-usage/scripts/ai_usage_alert.py \
+  --slack-mode always \
+  --channel finops
+```
+
+Use `--slack-mode on-alert` to send only when collection is degraded, an AWS
+Budget notification is in `ALARM`, or a configured budget reaches
+`AI_USAGE_ALERT_PERCENT` (default `100`). The default Slack mode is `never`.
+
+The script calls these data planes independently:
+
+- AWS Budget API for authoritative configured-scope MTD Bedrock cost.
+- AWS IAM API for customer-path user and active/inactive credential counts.
+- Anthropic `/v1/organizations/cost_report` for MTD direct API cost.
+- Anthropic `/v1/organizations/usage_report/messages` for token usage grouped by API key, model, and workspace.
+- Anthropic `/v1/organizations/workspaces` and `/v1/organizations/api_keys` for optional readable names. If either metadata call is denied, the report keeps the cost and usage data and falls back to ids.
+- Slack `conversations.list` and `chat.postMessage` for bot delivery.
+
+Anthropic Cost API amounts are decimal strings in cents. The script divides by
+100 before summing USD cost. It follows `has_more` and `next_page` for both
+Anthropic endpoints. Priority Tier usage triggers a warning because the direct
+Cost API does not include Priority Tier cost.
+
+The Cost API supports authoritative grouping by workspace and description, not
+by API key. Report API-key token usage separately and do not present estimated
+per-key dollars as provider-billed cost. Slack reports include the top models,
+workspaces, and API keys by usage. Costs attributed to the Default Workspace
+are retained under the explicit `Default Workspace` label.
+
+Do not add the Bedrock and Anthropic amounts when either source is unavailable.
+The report must show the missing source as unavailable rather than `$0`.
 
 ## Cost Check Workflow
 

@@ -12,10 +12,12 @@ It helps you:
 - Review recent Bedrock activity from CloudTrail.
 - Aggregate token counts from Bedrock invocation logs when a CloudWatch Logs
   destination is configured.
+- Pull direct Anthropic API cost plus workspace- and API-key-level token usage through the Admin API.
 - Show scoped Cost Explorer totals when a Billing View is configured.
 - Create a new Bedrock credential with customer and key-level tags.
 - Smoke-test the operator key end to end.
 - Disable a customer key without deleting the IAM user.
+- Format the AWS and Anthropic snapshots as one Slack Block Kit alert.
 
 ## Install
 
@@ -129,6 +131,58 @@ export BEDROCK_USAGE_INVOCATION_LOG_GROUP=/aws/bedrock/model-invocations
 The script uses CloudWatch Logs Insights and prints only aggregate calls, model
 ids, principal names, request metadata, and token counts. It does not print raw
 prompts or responses.
+
+## Run the Combined AI Usage Alert
+
+The combined alert is a deterministic script. A scheduler runs it directly; it
+does not ask Codex to invoke this skill.
+
+Set the Bedrock configuration described above, then provide an Anthropic Admin
+API key:
+
+```bash
+export ANTHROPIC_ADMIN_API_KEY=...
+```
+
+Preview the normalized report and Slack blocks without sending anything:
+
+```bash
+bedrock-customer-usage/scripts/ai_usage_alert.py \
+  --slack-mode never \
+  --output json
+```
+
+Send every scheduled report with a Slack bot token:
+
+```bash
+export SLACK_BOT_TOKEN=xoxb-...
+
+bedrock-customer-usage/scripts/ai_usage_alert.py \
+  --slack-mode always \
+  --channel finops
+```
+
+Use `--slack-mode on-alert` to send only when a provider is unavailable, an AWS
+Budget notification is in `ALARM`, or a configured budget reaches the alert
+percentage. The default mode is `never`, so an accidental local run cannot post
+to Slack.
+
+The AWS section comes from the configured Budget API and customer-path IAM
+inventory. The Anthropic section comes from
+`/v1/organizations/cost_report` and
+`/v1/organizations/usage_report/messages`. The script handles pagination and
+converts Anthropic cost amounts from cents to dollars before aggregating them.
+It also uses the Workspace and API Key list endpoints to attach readable names;
+if those metadata calls are denied, cost and usage collection continue with
+the provider ids. Slack shows the top models, workspaces, and API keys.
+
+Anthropic provides provider-billed cost grouping by workspace and description,
+not by API key. The report therefore shows authoritative workspace dollars and
+API-key token usage as separate measures instead of estimating per-key cost.
+
+The two sources fail independently. If one source is unavailable, the report
+keeps the other source's data, marks the run as an alert, and does not treat the
+missing source as zero cost.
 
 ## Create a Customer Key
 

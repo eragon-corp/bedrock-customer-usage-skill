@@ -7,5 +7,7 @@
 *.json
 !.vscode/extensions.json
 node_modules/
+__pycache__/
+*.py[cod]
 dist/
 build/

@@ -275,6 +275,54 @@ export AWS_REGION=ap-southeast-1
 export AWS_DEFAULT_REGION=ap-southeast-1
 ```
 
+## Configure the Combined API Alert
+
+The scheduled alert is a standalone script. It calls AWS, Anthropic, and Slack
+APIs directly and does not require a running Codex session.
+
+Provide the Anthropic Admin API key and Slack bot token through the scheduler's
+secret store:
+
+```bash
+export ANTHROPIC_ADMIN_API_KEY=...
+export SLACK_BOT_TOKEN=xoxb-...
+export SLACK_CHANNEL=finops
+```
+
+Optionally configure an Anthropic reporting budget and alert percentage:
+
+```bash
+export ANTHROPIC_MONTHLY_BUDGET_USD=10000
+export AI_USAGE_ALERT_PERCENT=100
+```
+
+Verify collection without sending Slack:
+
+```bash
+bedrock-customer-usage/scripts/ai_usage_alert.py \
+  --slack-mode never \
+  --output json
+```
+
+After reviewing the JSON, test one bot delivery:
+
+```bash
+bedrock-customer-usage/scripts/ai_usage_alert.py \
+  --slack-mode always \
+  --channel "$SLACK_CHANNEL"
+```
+
+The Anthropic section reports provider-billed cost by workspace and token usage
+by API key, workspace, and model. Workspace and API-key names are optional
+metadata enrichment; missing list permissions produce warnings but do not hide
+the Usage/Cost API totals. Do not label API-key token shares as provider-billed
+per-key cost because the Cost API does not support API-key grouping.
+
+The Slack app needs `chat:write`. Resolving a channel name also needs
+`channels:read`; private channels need the equivalent private-channel read scope
+and the bot must be invited. A channel id can be passed directly when channel
+listing is intentionally unavailable.
+
 ## Smoke Test the Operator
 
 Run:
