@@ -4,6 +4,7 @@
 !bedrock-customer-usage/config.example.env
 *.pem
 *.key
+token.md
 *.json
 !.vscode/extensions.json
 node_modules/

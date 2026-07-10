@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import datetime as dt
 import json
 from pathlib import Path
 import tempfile
@@ -24,232 +25,158 @@ def load_module():
 
 
 class AnthropicCollectorTests(unittest.TestCase):
-    def test_cost_is_converted_from_cents_and_all_pages_are_aggregated(self):
+    def test_workspace_daily_cost_is_aggregated_with_customer_bearer_token(self):
         module = load_module()
         calls: list[str] = []
 
         def fake_get(url: str, headers: dict[str, str]) -> dict:
             calls.append(url)
-            self.assertEqual(headers["x-api-key"], "admin-key")
+            self.assertEqual(headers["Authorization"], "Bearer customer-token")
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
-            page = query.get("page", [""])[0]
-            if "/workspaces" in url:
-                return {
-                    "data": [
-                        {"id": "wrk-1", "name": "Production"},
-                        {"id": "wrk-2", "name": "Development"},
-                    ],
-                    "has_more": False,
-                    "last_id": "wrk-2",
-                }
-            if "/api_keys" in url:
-                return {
-                    "data": [
-                        {"id": "key-1", "name": "Production Key"},
-                        {"id": "key-2", "name": "Priority Key"},
-                        {"id": "key-default", "name": "Default Key"},
-                    ],
-                    "has_more": False,
-                    "last_id": "key-default",
-                }
-            if "/cost_report" in url:
-                if not page:
-                    return {
-                        "data": [
-                            {
-                                "starting_at": "2026-07-01T00:00:00Z",
-                                "ending_at": "2026-07-02T00:00:00Z",
-                                "results": [
-                                    {
-                                        "amount": "123.45",
-                                        "currency": "USD",
-                                        "workspace_id": "wrk-1",
-                                        "model": "claude-opus",
-                                        "cost_type": "tokens",
-                                    },
-                                    {
-                                        "amount": "100",
-                                        "currency": "USD",
-                                        "workspace_id": "wrk-1",
-                                        "model": None,
-                                        "cost_type": "web_search",
-                                    },
-                                    {
-                                        "amount": "25",
-                                        "currency": "USD",
-                                        "workspace_id": None,
-                                        "model": "claude-haiku",
-                                        "cost_type": "tokens",
-                                    },
-                                ],
-                            }
-                        ],
-                        "has_more": True,
-                        "next_page": "cost-next",
-                    }
-                self.assertEqual(page, "cost-next")
-                return {
-                    "data": [
-                        {
-                            "starting_at": "2026-07-02T00:00:00Z",
-                            "ending_at": "2026-07-03T00:00:00Z",
-                            "results": [
-                                {
-                                    "amount": "50",
-                                    "currency": "USD",
-                                    "workspace_id": "wrk-2",
-                                    "model": "claude-sonnet",
-                                    "cost_type": "tokens",
-                                }
-                            ],
-                        }
-                    ],
-                    "has_more": False,
-                    "next_page": None,
-                }
-
-            if not page:
-                return {
-                    "data": [
-                        {
-                            "starting_at": "2026-07-01T00:00:00Z",
-                            "ending_at": "2026-07-02T00:00:00Z",
-                            "results": [
-                                {
-                                    "uncached_input_tokens": 1000,
-                                    "cache_creation": {
-                                        "ephemeral_5m_input_tokens": 200,
-                                        "ephemeral_1h_input_tokens": 50,
-                                    },
-                                    "cache_read_input_tokens": 300,
-                                    "output_tokens": 400,
-                                    "workspace_id": "wrk-1",
-                                    "api_key_id": "key-1",
-                                    "model": "claude-opus",
-                                    "service_tier": "standard",
-                                },
-                                {
-                                    "uncached_input_tokens": 10,
-                                    "cache_creation": {},
-                                    "cache_read_input_tokens": 0,
-                                    "output_tokens": 5,
-                                    "workspace_id": None,
-                                    "api_key_id": "key-default",
-                                    "model": "claude-haiku",
-                                    "service_tier": "standard",
-                                }
-                            ],
-                        }
-                    ],
-                    "has_more": True,
-                    "next_page": "usage-next",
-                }
-            self.assertEqual(page, "usage-next")
+            self.assertEqual(query["startDate"], ["2026-07-01"])
+            self.assertEqual(query["endDate"], ["2026-07-09"])
             return {
-                "data": [
+                "start_date": "2026-07-01",
+                "end_date": "2026-07-09",
+                "complete": True,
+                "data_complete_through": "2026-07-09",
+                "missing_dates": [],
+                "workspaces": [
                     {
-                        "starting_at": "2026-07-02T00:00:00Z",
-                        "ending_at": "2026-07-03T00:00:00Z",
-                        "results": [
-                            {
-                                "uncached_input_tokens": 200,
-                                "cache_creation": {},
-                                "cache_read_input_tokens": 25,
-                                "output_tokens": 50,
-                                "workspace_id": "wrk-2",
-                                "api_key_id": "key-2",
-                                "model": "claude-sonnet",
-                                "service_tier": "priority",
-                            }
-                        ],
-                    }
+                        "date": "2026-07-01",
+                        "workspace_id": "wrk-1",
+                        "workspace_name": "Production",
+                        "api_key_count": 2,
+                        "active_api_key_count": 2,
+                        "cost": {
+                            "availability": "live",
+                            "cost_usd": 12.345678,
+                            "currency": "USD",
+                            "source": "daily_snapshot_rollup",
+                        },
+                    },
+                    {
+                        "date": "2026-07-02",
+                        "workspace_id": "wrk-1",
+                        "workspace_name": "Production",
+                        "api_key_count": 3,
+                        "active_api_key_count": 2,
+                        "cost": {
+                            "availability": "live",
+                            "cost_usd": 7.654322,
+                            "currency": "USD",
+                            "source": "daily_snapshot_rollup",
+                        },
+                    },
+                    {
+                        "date": "2026-07-01",
+                        "workspace_id": "wrk-2",
+                        "workspace_name": "Development",
+                        "api_key_count": 1,
+                        "active_api_key_count": 1,
+                        "cost": {
+                            "availability": "live",
+                            "cost_usd": 2.5,
+                            "currency": "USD",
+                            "source": "daily_snapshot_rollup",
+                        },
+                    },
                 ],
-                "has_more": False,
-                "next_page": None,
             }
 
         snapshot = module.collect_anthropic(
-            admin_key="admin-key",
-            period_start="2026-07-01T00:00:00Z",
-            period_end="2026-07-11T00:00:00Z",
+            customer_token="customer-token",
+            period_start="2026-07-01",
+            period_end="2026-07-09",
             http_get_json=fake_get,
         )
 
         self.assertTrue(snapshot["available"])
-        self.assertEqual(snapshot["mtd_cost_usd"], 2.9845)
-        self.assertEqual(snapshot["usage"]["input_tokens"], 1785)
-        self.assertEqual(snapshot["usage"]["output_tokens"], 455)
-        self.assertTrue(snapshot["usage"]["priority_tier_detected"])
-        self.assertEqual(snapshot["top_models"][0]["model"], "claude-opus")
+        self.assertEqual(snapshot["mtd_cost_usd"], 22.5)
         self.assertEqual(snapshot["top_workspaces"][0]["workspace_name"], "Production")
-        self.assertTrue(
-            any(
-                item["workspace_name"] == "Default Workspace"
-                and item["workspace_id"] is None
-                for item in snapshot["top_workspaces"]
-            )
-        )
-        self.assertEqual(snapshot["top_api_keys"][0]["api_key_name"], "Production Key")
-        self.assertEqual(snapshot["top_api_keys"][0]["total_tokens"], 1950)
-        self.assertEqual(len(calls), 6)
-        self.assertTrue(any("page=cost-next" in url for url in calls))
-        self.assertTrue(any("page=usage-next" in url for url in calls))
-        usage_url = next(url for url in calls if "/usage_report/messages" in url and "page=" not in url)
-        usage_query = urllib.parse.parse_qs(urllib.parse.urlsplit(usage_url).query)
-        self.assertIn("api_key_id", usage_query["group_by[]"])
+        self.assertEqual(snapshot["top_workspaces"][0]["cost_usd"], 20.0)
+        self.assertEqual(snapshot["top_workspaces"][0]["available_days"], 2)
+        self.assertEqual(snapshot["workspace_count"], 2)
+        self.assertTrue(snapshot["data_complete"])
+        self.assertEqual(snapshot["data_complete_through"], "2026-07-09")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("/v1/analytics/workspace-usage/daily", calls[0])
 
-    def test_metadata_access_denied_keeps_usage_and_cost_available(self):
+    def test_incomplete_workspace_snapshot_warns_and_triggers_alert(self):
         module = load_module()
 
         def fake_get(url: str, headers: dict[str, str]) -> dict:
-            if "/workspaces" in url or "/api_keys" in url:
-                raise RuntimeError("HTTP 403: forbidden")
-            if "/cost_report" in url:
-                return {
-                    "data": [
-                        {
-                            "results": [
-                                {
-                                    "amount": "100",
-                                    "currency": "USD",
-                                    "workspace_id": "wrk-restricted",
-                                }
-                            ]
-                        }
-                    ],
-                    "has_more": False,
-                }
             return {
-                "data": [
+                "start_date": "2026-07-01",
+                "end_date": "2026-07-09",
+                "complete": False,
+                "data_complete_through": "2026-07-07",
+                "missing_dates": ["2026-07-08"],
+                "workspaces": [
                     {
-                        "results": [
-                            {
-                                "uncached_input_tokens": 10,
-                                "output_tokens": 5,
-                                "workspace_id": "wrk-restricted",
-                                "api_key_id": "key-restricted",
-                                "model": "claude-opus",
-                                "service_tier": "standard",
-                            }
-                        ]
-                    }
+                        "date": "2026-07-07",
+                        "workspace_id": "wrk-1",
+                        "workspace_name": "Production",
+                        "cost": {
+                            "availability": "live",
+                            "cost_usd": 5.0,
+                            "currency": "USD",
+                            "source": "daily_snapshot_rollup",
+                        },
+                    },
+                    {
+                        "date": "2026-07-09",
+                        "workspace_id": "wrk-1",
+                        "workspace_name": "Production",
+                        "cost": {
+                            "availability": "unavailable",
+                            "cost_usd": None,
+                            "currency": "USD",
+                            "source": "daily_snapshot_rollup",
+                            "unavailable_reason": "snapshot_pending",
+                        },
+                    },
                 ],
-                "has_more": False,
             }
 
         snapshot = module.collect_anthropic(
-            admin_key="admin-key",
-            period_start="2026-07-01T00:00:00Z",
-            period_end="2026-07-11T00:00:00Z",
+            customer_token="customer-token",
+            period_start="2026-07-01",
+            period_end="2026-07-09",
             http_get_json=fake_get,
         )
 
         self.assertTrue(snapshot["available"])
-        self.assertEqual(snapshot["mtd_cost_usd"], 1.0)
-        self.assertEqual(snapshot["top_workspaces"][0]["workspace_name"], "wrk-restricted")
-        self.assertEqual(snapshot["top_api_keys"][0]["api_key_name"], "key-restricted")
-        self.assertEqual(snapshot["top_api_keys"][0]["workspace_name"], "wrk-restricted")
-        self.assertEqual(len(snapshot["warnings"]), 2)
+        self.assertEqual(snapshot["mtd_cost_usd"], 5.0)
+        self.assertFalse(snapshot["data_complete"])
+        self.assertEqual(snapshot["top_workspaces"][0]["unavailable_days"], 1)
+        self.assertTrue(
+            any("2026-07-08" in warning for warning in snapshot["warnings"])
+        )
+        bedrock = {
+            "provider": "aws_bedrock",
+            "available": True,
+            "mtd_cost_usd": 10.0,
+            "budget": {},
+            "notifications": [],
+            "warnings": [],
+        }
+        report = module.build_report(
+            bedrock,
+            snapshot,
+            generated_at="2026-07-10T03:00:00Z",
+            period_start="2026-07-01",
+            period_end="2026-07-09",
+        )
+        self.assertEqual(report["status"], "alert")
+        self.assertIsNone(report["combined_mtd_cost_usd"])
+
+    def test_period_uses_complete_utc_days(self):
+        module = load_module()
+        start, end = module._period(
+            dt.datetime(2026, 7, 10, 23, 30, tzinfo=dt.timezone.utc)
+        )
+        self.assertEqual((start, end), ("2026-07-01", "2026-07-09"))
 
 
 class BedrockCollectorTests(unittest.TestCase):
@@ -381,29 +308,20 @@ class ReportAndSlackTests(unittest.TestCase):
         }
         anthropic = {
             "provider": "anthropic",
+            "label": "Anthropic Workspace Cost",
             "available": True,
             "mtd_cost_usd": 12.5,
+            "data_complete": True,
+            "data_complete_through": "2026-07-09",
+            "workspace_count": 1,
             "budget": {"limit_usd": 100.0, "percent_used": 12.5},
-            "usage": {
-                "input_tokens": 1200,
-                "output_tokens": 300,
-                "cache_read_input_tokens": 200,
-                "priority_tier_detected": False,
-            },
-            "top_models": [{"model": "claude-opus", "total_tokens": 1500, "cost_usd": 12.5}],
             "top_workspaces": [
                 {
                     "workspace_id": "wrk-1",
                     "workspace_name": "Production",
-                    "total_tokens": 1500,
                     "cost_usd": 12.5,
-                }
-            ],
-            "top_api_keys": [
-                {
-                    "api_key_id": "key-1",
-                    "api_key_name": "Production Key",
-                    "total_tokens": 1500,
+                    "available_days": 9,
+                    "unavailable_days": 0,
                 }
             ],
             "warnings": [],
@@ -413,8 +331,8 @@ class ReportAndSlackTests(unittest.TestCase):
             bedrock,
             anthropic,
             generated_at="2026-07-10T03:00:00Z",
-            period_start="2026-07-01T00:00:00Z",
-            period_end="2026-07-11T00:00:00Z",
+            period_start="2026-07-01",
+            period_end="2026-07-09",
         )
         blocks = module.build_slack_blocks(report)
         rendered = json.dumps(blocks)
@@ -422,12 +340,13 @@ class ReportAndSlackTests(unittest.TestCase):
         self.assertEqual(report["combined_mtd_cost_usd"], 312.5)
         self.assertEqual(report["status"], "healthy")
         self.assertIn("AWS Bedrock", rendered)
-        self.assertIn("Anthropic Direct API", rendered)
+        self.assertIn("Anthropic Workspace Cost", rendered)
         self.assertIn("IAM users", rendered)
         self.assertIn("Top workspaces", rendered)
         self.assertIn("Production", rendered)
-        self.assertIn("Top API keys by usage", rendered)
-        self.assertIn("Production Key", rendered)
+        self.assertIn("complete day(s)", rendered)
+        self.assertNotIn("Top API keys by usage", rendered)
+        self.assertNotIn("Input tokens", rendered)
 
     def test_unavailable_source_is_an_alert_and_never_counted_as_zero(self):
         module = load_module()
@@ -455,7 +374,7 @@ class ReportAndSlackTests(unittest.TestCase):
         self.assertTrue(any("Anthropic" in warning for warning in report["warnings"]))
         self.assertEqual(
             module.build_slack_text(report),
-            "AI Usage Alert: alert · AWS Bedrock $10.00 · Anthropic Direct API unavailable",
+            "AI Usage Alert: alert · AWS Bedrock $10.00 · Anthropic Workspace Cost unavailable",
         )
 
     def test_slack_sender_requires_bot_token_and_resolves_channel_name(self):

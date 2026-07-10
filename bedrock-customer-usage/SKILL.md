@@ -1,6 +1,6 @@
 ---
 name: bedrock-customer-usage
-description: Check customer-scoped AWS Bedrock and direct Anthropic cost and usage, inspect Bedrock IAM credentials, and produce bot-only Slack alerts. Use when asked about Bedrock spend, budget status, customer key activity, Anthropic Admin Usage/Cost API data, combined AI spend, or scheduled Slack cost alerts.
+description: Check customer-scoped AWS Bedrock and Anthropic workspace cost, inspect Bedrock IAM credentials, and produce bot-only Slack alerts. Use when asked about Bedrock spend, budget status, customer key activity, Anthropic workspace cost from Eragon analytics, combined AI spend, or scheduled Slack cost alerts.
 ---
 
 # Bedrock Customer Usage
@@ -37,7 +37,7 @@ bedrock-customer-usage/scripts/check_bedrock_customer_usage.sh --hours 168
 - Key creation: `scripts/create_bedrock_customer_key.sh` creates one IAM user per credential and tags it for future customer-level and key-level cost attribution. It supports AWS access keys by default and Bedrock bearer API keys with `--credential-type bearer`.
 - Operator smoke test: `scripts/smoke_bedrock_customer_operator.sh` creates a temporary user/credential, verifies Bedrock access, disables and deletes the temporary credential, and tries to clean up the temporary user.
 - Key disable: `scripts/disable_bedrock_customer_key.sh` disables one AWS access key or Bedrock service-specific credential after verifying it belongs to the configured customer path.
-- Combined alert: `scripts/ai_usage_alert.py` calls AWS Budget and IAM APIs plus Anthropic Admin Usage/Cost APIs, normalizes both snapshots, formats Slack Block Kit, and optionally posts with a Slack bot token.
+- Combined alert: `scripts/ai_usage_alert.py` calls AWS Budget and IAM APIs plus the Eragon workspace daily analytics API, normalizes both snapshots, formats Slack Block Kit, and optionally posts with a Slack bot token.
 
 ## Credentials
 
@@ -53,9 +53,9 @@ The scripts auto-load shared configuration from the first file that exists:
 
 Never print full `AWS_SECRET_ACCESS_KEY` or `AWS_BEARER_TOKEN_BEDROCK` values. Mask access key ids unless the user explicitly needs an exact id for AWS lookup.
 
-For direct Anthropic reporting, set `ANTHROPIC_ADMIN_API_KEY` to an Admin API
-key. Do not use a normal Claude inference key. Keep the key in the scheduler's
-secret store or environment and never print it.
+For Anthropic workspace cost reporting, set `ERAGON_CUSTOMER_TOKEN` to an Eragon
+customer service token with `anthropic:analytics:read`. Keep the token in the
+scheduler's secret store or environment and never print it.
 
 For Slack delivery, set `SLACK_BOT_TOKEN` and pass `--channel`. The combined
 alert accepts only `xoxb-` bot tokens and does not fall back to a user token.
@@ -88,7 +88,7 @@ blocks:
 
 ```bash
 BEDROCK_USAGE_OPERATOR_CREDENTIALS=/secure/path/operator.env \
-ANTHROPIC_ADMIN_API_KEY=... \
+ERAGON_CUSTOMER_TOKEN=... \
 bedrock-customer-usage/scripts/ai_usage_alert.py \
   --slack-mode never \
   --output json
@@ -111,21 +111,16 @@ The script calls these data planes independently:
 
 - AWS Budget API for authoritative configured-scope MTD Bedrock cost.
 - AWS IAM API for customer-path user and active/inactive credential counts.
-- Anthropic `/v1/organizations/cost_report` for MTD direct API cost.
-- Anthropic `/v1/organizations/usage_report/messages` for token usage grouped by API key, model, and workspace.
-- Anthropic `/v1/organizations/workspaces` and `/v1/organizations/api_keys` for optional readable names. If either metadata call is denied, the report keeps the cost and usage data and falls back to ids.
+- Eragon `/v1/analytics/workspace-usage/daily` for daily Anthropic workspace cost snapshots. The customer request reads Eragon's snapshot store rather than calling Anthropic live.
 - Slack `conversations.list` and `chat.postMessage` for bot delivery.
 
-Anthropic Cost API amounts are decimal strings in cents. The script divides by
-100 before summing USD cost. It follows `has_more` and `next_page` for both
-Anthropic endpoints. Priority Tier usage triggers a warning because the direct
-Cost API does not include Priority Tier cost.
-
-The Cost API supports authoritative grouping by workspace and description, not
-by API key. Report API-key token usage separately and do not present estimated
-per-key dollars as provider-billed cost. Slack reports include the top models,
-workspaces, and API keys by usage. Costs attributed to the Default Workspace
-are retained under the explicit `Default Workspace` label.
+The script sends `startDate` and `endDate` as inclusive UTC dates. Its default
+window is the first day of the month through yesterday in UTC. It sums daily
+`cost_usd` values by workspace and retains `complete`,
+`data_complete_through`, and `missing_dates` from the API response. Missing
+dates or unavailable workspace-day costs trigger alert status and are never
+silently treated as zero. Combined MTD cost remains unavailable while the
+Anthropic workspace snapshot is incomplete.
 
 Do not add the Bedrock and Anthropic amounts when either source is unavailable.
 The report must show the missing source as unavailable rather than `$0`.

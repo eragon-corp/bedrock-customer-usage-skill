@@ -277,14 +277,14 @@ export AWS_DEFAULT_REGION=ap-southeast-1
 
 ## Configure the Combined API Alert
 
-The scheduled alert is a standalone script. It calls AWS, Anthropic, and Slack
-APIs directly and does not require a running Codex session.
+The scheduled alert is a standalone script. It calls AWS, Eragon analytics,
+and Slack APIs directly and does not require a running Codex session.
 
-Provide the Anthropic Admin API key and Slack bot token through the scheduler's
-secret store:
+Provide an Eragon customer service token with `anthropic:analytics:read` and a
+Slack bot token through the scheduler's secret store:
 
 ```bash
-export ANTHROPIC_ADMIN_API_KEY=...
+export ERAGON_CUSTOMER_TOKEN=...
 export SLACK_BOT_TOKEN=xoxb-...
 export SLACK_CHANNEL=finops
 ```
@@ -312,11 +312,11 @@ bedrock-customer-usage/scripts/ai_usage_alert.py \
   --channel "$SLACK_CHANNEL"
 ```
 
-The Anthropic section reports provider-billed cost by workspace and token usage
-by API key, workspace, and model. Workspace and API-key names are optional
-metadata enrichment; missing list permissions produce warnings but do not hide
-the Usage/Cost API totals. Do not label API-key token shares as provider-billed
-per-key cost because the Cost API does not support API-key grouping.
+The Anthropic section reads Eragon's materialized daily snapshots from
+`/v1/analytics/workspace-usage/daily` and reports cost by workspace. The default
+range is month-to-date through yesterday in UTC. Missing snapshot dates or
+unavailable workspace-day costs produce warnings and alert status rather than
+being counted as zero.
 
 The Slack app needs `chat:write`. Resolving a channel name also needs
 `channels:read`; private channels need the equivalent private-channel read scope

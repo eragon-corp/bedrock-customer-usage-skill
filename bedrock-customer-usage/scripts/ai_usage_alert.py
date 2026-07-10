@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect AWS Bedrock and Anthropic usage, format it, and optionally alert Slack."""
+"""Collect AWS Bedrock and Anthropic workspace cost and optionally alert Slack."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 
 
-ANTHROPIC_API_BASE = "https://api.anthropic.com"
+ERAGON_KEYS_API_BASE = "https://api-keys.eragon.ai"
 SLACK_API_BASE = "https://slack.com/api"
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -31,7 +31,9 @@ AwsJson = Callable[[list[str], dict[str, str] | None], dict[str, Any]]
 def read_env_file(path: Path) -> dict[str, str]:
     """Read simple KEY=value or export KEY=value files without running a shell."""
     values: dict[str, str] = {}
-    for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for line_number, raw_line in enumerate(
+        path.read_text(encoding="utf-8").splitlines(), 1
+    ):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -43,14 +45,18 @@ def read_env_file(path: Path) -> dict[str, str]:
             raise ValueError(f"invalid env assignment at {path}:{line_number}")
         parts = shlex.split(raw_value, comments=True, posix=True)
         if len(parts) > 1:
-            raise ValueError(f"quote env values containing spaces at {path}:{line_number}")
+            raise ValueError(
+                f"quote env values containing spaces at {path}:{line_number}"
+            )
         values[name] = parts[0] if parts else ""
     return values
 
 
 def load_config(config_path: str | None = None) -> Path | None:
     script_dir = Path(__file__).resolve().parent
-    explicit = config_path or os.environ.get("BEDROCK_CUSTOMER_USAGE_CONFIG", "").strip()
+    explicit = (
+        config_path or os.environ.get("BEDROCK_CUSTOMER_USAGE_CONFIG", "").strip()
+    )
     candidates = (
         [Path(explicit).expanduser()]
         if explicit
@@ -99,7 +105,9 @@ def run_aws_json(args: list[str], env: dict[str, str] | None = None) -> dict[str
     try:
         return json.loads(result.stdout or "{}")
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"AWS CLI returned invalid JSON for {' '.join(args[:2])}") from exc
+        raise RuntimeError(
+            f"AWS CLI returned invalid JSON for {' '.join(args[:2])}"
+        ) from exc
 
 
 def _decimal(value: Any, default: str = "0") -> Decimal:
@@ -134,13 +142,21 @@ def collect_bedrock(
         aws_env,
     )
     budget = budget_response.get("Budget") or {}
-    actual = _decimal((budget.get("CalculatedSpend") or {}).get("ActualSpend", {}).get("Amount"))
-    actual_unit = (budget.get("CalculatedSpend") or {}).get("ActualSpend", {}).get("Unit", "USD")
+    actual = _decimal(
+        (budget.get("CalculatedSpend") or {}).get("ActualSpend", {}).get("Amount")
+    )
+    actual_unit = (
+        (budget.get("CalculatedSpend") or {}).get("ActualSpend", {}).get("Unit", "USD")
+    )
     limit = _decimal((budget.get("BudgetLimit") or {}).get("Amount"))
     limit_unit = (budget.get("BudgetLimit") or {}).get("Unit", "USD")
     if actual_unit != "USD" or limit_unit != "USD":
-        raise ValueError(f"Bedrock Budget must use USD, got actual={actual_unit} limit={limit_unit}")
-    forecast_raw = (budget.get("CalculatedSpend") or {}).get("ForecastedSpend", {}).get("Amount")
+        raise ValueError(
+            f"Bedrock Budget must use USD, got actual={actual_unit} limit={limit_unit}"
+        )
+    forecast_raw = (
+        (budget.get("CalculatedSpend") or {}).get("ForecastedSpend", {}).get("Amount")
+    )
     forecast = _decimal(forecast_raw) if forecast_raw not in (None, "") else None
     percent_used = (actual / limit * Decimal("100")) if limit > 0 else None
 
@@ -232,7 +248,9 @@ def collect_bedrock(
                     ],
                     aws_env,
                 )
-                for credential in bearer_response.get("ServiceSpecificCredentials") or []:
+                for credential in (
+                    bearer_response.get("ServiceSpecificCredentials") or []
+                ):
                     bearer_credentials += 1
                     if credential.get("Status") == "Active":
                         active += 1
@@ -240,7 +258,9 @@ def collect_bedrock(
                         inactive += 1
             except Exception as exc:
                 bearer_inventory_complete = False
-                warnings.append(f"Bedrock bearer credential inventory unavailable: {exc}")
+                warnings.append(
+                    f"Bedrock bearer credential inventory unavailable: {exc}"
+                )
 
         total = access_keys + bearer_credentials if bearer_inventory_complete else None
         iam.update(
@@ -271,7 +291,9 @@ def collect_bedrock(
             "name": budget.get("BudgetName") or budget_name,
             "limit_usd": _float(limit),
             "forecast_usd": _float(forecast),
-            "percent_used": round(float(percent_used), 2) if percent_used is not None else None,
+            "percent_used": round(float(percent_used), 2)
+            if percent_used is not None
+            else None,
         },
         "notifications": notifications,
         "iam": iam,
@@ -307,234 +329,107 @@ def http_post_json(
         raise RuntimeError(f"HTTP {exc.code}: {body[:500]}") from exc
 
 
-def _paginated_anthropic_get(
-    endpoint: str,
-    params: dict[str, Any],
-    headers: dict[str, str],
-    getter: HttpGetJson,
-) -> list[dict[str, Any]]:
-    pages: list[dict[str, Any]] = []
-    page_token: str | None = None
-    for _ in range(100):
-        query = dict(params)
-        if page_token:
-            query["page"] = page_token
-        url = f"{ANTHROPIC_API_BASE}{endpoint}?{urllib.parse.urlencode(query, doseq=True)}"
-        payload = getter(url, headers)
-        pages.append(payload)
-        if not payload.get("has_more"):
-            return pages
-        next_page = payload.get("next_page")
-        if not next_page or next_page == page_token:
-            raise RuntimeError(f"Anthropic pagination stalled for {endpoint}")
-        page_token = str(next_page)
-    raise RuntimeError(f"Anthropic pagination exceeded 100 pages for {endpoint}")
-
-
-def _paginated_anthropic_list(
-    endpoint: str,
-    params: dict[str, Any],
-    headers: dict[str, str],
-    getter: HttpGetJson,
-) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    after_id: str | None = None
-    for _ in range(100):
-        query = dict(params)
-        if after_id:
-            query["after_id"] = after_id
-        url = f"{ANTHROPIC_API_BASE}{endpoint}?{urllib.parse.urlencode(query, doseq=True)}"
-        payload = getter(url, headers)
-        items.extend(payload.get("data") or [])
-        if not payload.get("has_more"):
-            return items
-        last_id = payload.get("last_id")
-        if not last_id or last_id == after_id:
-            raise RuntimeError(f"Anthropic pagination stalled for {endpoint}")
-        after_id = str(last_id)
-    raise RuntimeError(f"Anthropic pagination exceeded 100 pages for {endpoint}")
-
-
-def _cache_creation_tokens(result: dict[str, Any]) -> int:
-    cache_creation = result.get("cache_creation")
-    if isinstance(cache_creation, dict):
-        return sum(int(value or 0) for value in cache_creation.values())
-    return int(result.get("cache_creation_input_tokens") or 0)
-
-
 def collect_anthropic(
     *,
-    admin_key: str,
+    customer_token: str,
     period_start: str,
     period_end: str,
     monthly_budget_usd: float | None = None,
+    api_base: str = ERAGON_KEYS_API_BASE,
     http_get_json: HttpGetJson = http_get_json,
 ) -> dict[str, Any]:
-    if not admin_key:
-        raise ValueError("ANTHROPIC_ADMIN_API_KEY is required")
+    if not customer_token:
+        raise ValueError("ERAGON_CUSTOMER_TOKEN is required")
     headers = {
-        "x-api-key": admin_key,
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
+        "Authorization": f"Bearer {customer_token}",
+        "Accept": "application/json",
         "user-agent": "eragon-bedrock-customer-usage/1.0",
     }
+    query = urllib.parse.urlencode({"startDate": period_start, "endDate": period_end})
+    url = f"{api_base.rstrip('/')}/v1/analytics/workspace-usage/daily?{query}"
+    payload = http_get_json(url, headers)
+
     warnings: list[str] = []
-    try:
-        workspaces = _paginated_anthropic_list(
-            "/v1/organizations/workspaces",
-            {"limit": 1000, "include_archived": "true"},
-            headers,
-            http_get_json,
-        )
-    except Exception as exc:
-        workspaces = []
-        warnings.append(f"Anthropic workspace names unavailable: {exc}")
-    try:
-        api_keys = _paginated_anthropic_list(
-            "/v1/organizations/api_keys",
-            {"limit": 1000},
-            headers,
-            http_get_json,
-        )
-    except Exception as exc:
-        api_keys = []
-        warnings.append(f"Anthropic API key names unavailable: {exc}")
-    workspace_names = {
-        str(item["id"]): str(item.get("name") or item["id"])
-        for item in workspaces
-        if item.get("id")
-    }
-    api_key_metadata = {
-        str(item["id"]): item for item in api_keys if item.get("id")
-    }
-    common = {"starting_at": period_start, "ending_at": period_end, "limit": 31}
-    cost_pages = _paginated_anthropic_get(
-        "/v1/organizations/cost_report",
-        {**common, "group_by[]": ["workspace_id", "description"]},
-        headers,
-        http_get_json,
-    )
-    usage_pages = _paginated_anthropic_get(
-        "/v1/organizations/usage_report/messages",
-        {
-            **common,
-            "bucket_width": "1d",
-            "group_by[]": ["api_key_id", "workspace_id", "model", "service_tier"],
-        },
-        headers,
-        http_get_json,
-    )
-
     total_cost = Decimal("0")
-    model_costs: dict[str, Decimal] = {}
-    workspace_costs: dict[str | None, Decimal] = {}
-    for page in cost_pages:
-        for bucket in page.get("data") or []:
-            for result in bucket.get("results") or []:
-                currency = result.get("currency", "USD")
-                if currency != "USD":
-                    raise ValueError(f"Anthropic Cost API returned unsupported currency: {currency}")
-                cost_usd = _decimal(result.get("amount")) / Decimal("100")
-                total_cost += cost_usd
-                model = result.get("model")
-                workspace = str(result["workspace_id"]) if result.get("workspace_id") else None
-                if model:
-                    model_costs[str(model)] = model_costs.get(str(model), Decimal("0")) + cost_usd
-                workspace_costs[workspace] = workspace_costs.get(workspace, Decimal("0")) + cost_usd
+    workspace_rollups: dict[str, dict[str, Any]] = {}
+    unavailable_snapshots = 0
+    for row in payload.get("workspaces") or []:
+        workspace_id = str(
+            row.get("workspace_id") or row.get("provider_workspace_id") or "unknown"
+        )
+        rollup = workspace_rollups.setdefault(
+            workspace_id,
+            {
+                "workspace_id": workspace_id,
+                "workspace_name": str(row.get("workspace_name") or workspace_id),
+                "cost": Decimal("0"),
+                "available_days": 0,
+                "unavailable_days": 0,
+                "api_key_count": 0,
+                "active_api_key_count": 0,
+            },
+        )
+        rollup["workspace_name"] = str(
+            row.get("workspace_name") or rollup["workspace_name"]
+        )
+        rollup["api_key_count"] = max(
+            int(rollup["api_key_count"]), int(row.get("api_key_count") or 0)
+        )
+        rollup["active_api_key_count"] = max(
+            int(rollup["active_api_key_count"]),
+            int(row.get("active_api_key_count") or 0),
+        )
+        cost = row.get("cost") or {}
+        cost_usd = cost.get("cost_usd")
+        if cost.get("availability") == "live" and cost_usd is not None:
+            currency = cost.get("currency", "USD")
+            if currency != "USD":
+                raise ValueError(
+                    f"Eragon workspace cost API returned unsupported currency: {currency}"
+                )
+            amount = _decimal(cost_usd)
+            total_cost += amount
+            rollup["cost"] += amount
+            rollup["available_days"] += 1
+        else:
+            rollup["unavailable_days"] += 1
+            unavailable_snapshots += 1
 
-    usage_totals = {
-        "uncached_input_tokens": 0,
-        "cache_creation_input_tokens": 0,
-        "cache_read_input_tokens": 0,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "priority_tier_detected": False,
-    }
-    model_tokens: dict[str, int] = {}
-    workspace_tokens: dict[str | None, int] = {}
-    api_key_tokens: dict[str | None, int] = {}
-    api_key_workspaces: dict[str | None, str | None] = {}
-    for page in usage_pages:
-        for bucket in page.get("data") or []:
-            for result in bucket.get("results") or []:
-                uncached = int(result.get("uncached_input_tokens") or 0)
-                cache_creation = _cache_creation_tokens(result)
-                cache_read = int(result.get("cache_read_input_tokens") or 0)
-                output = int(result.get("output_tokens") or 0)
-                input_total = uncached + cache_creation + cache_read
-                all_tokens = input_total + output
-                usage_totals["uncached_input_tokens"] += uncached
-                usage_totals["cache_creation_input_tokens"] += cache_creation
-                usage_totals["cache_read_input_tokens"] += cache_read
-                usage_totals["input_tokens"] += input_total
-                usage_totals["output_tokens"] += output
-                if result.get("service_tier") == "priority":
-                    usage_totals["priority_tier_detected"] = True
-                model = result.get("model")
-                workspace = str(result["workspace_id"]) if result.get("workspace_id") else None
-                api_key = str(result["api_key_id"]) if result.get("api_key_id") else None
-                if model:
-                    model_tokens[str(model)] = model_tokens.get(str(model), 0) + all_tokens
-                workspace_tokens[workspace] = workspace_tokens.get(workspace, 0) + all_tokens
-                api_key_tokens[api_key] = api_key_tokens.get(api_key, 0) + all_tokens
-                api_key_workspaces[api_key] = workspace
+    missing_dates = [str(value) for value in payload.get("missing_dates") or []]
+    if missing_dates:
+        warnings.append(
+            "Eragon workspace cost snapshots missing dates: " + ", ".join(missing_dates)
+        )
+    if not payload.get("complete") and not missing_dates:
+        warnings.append("Eragon workspace cost snapshot range is incomplete.")
+    if unavailable_snapshots:
+        warnings.append(
+            "Anthropic workspace cost unavailable for "
+            f"{unavailable_snapshots} workspace-day snapshot(s)."
+        )
 
-    top_models = [
-        {
-            "model": model,
-            "cost_usd": _float(model_costs.get(model, Decimal("0"))),
-            "total_tokens": model_tokens.get(model, 0),
-        }
-        for model in set(model_costs) | set(model_tokens)
-    ]
-    top_models.sort(key=lambda item: (item["cost_usd"], item["total_tokens"]), reverse=True)
+    data_complete = (
+        bool(payload.get("complete"))
+        and not missing_dates
+        and not unavailable_snapshots
+    )
     top_workspaces = [
         {
-            "workspace_id": workspace,
-            "workspace_name": (
-                "Default Workspace" if workspace is None else workspace_names.get(workspace, workspace)
-            ),
-            "cost_usd": _float(workspace_costs.get(workspace, Decimal("0"))),
-            "total_tokens": workspace_tokens.get(workspace, 0),
+            "workspace_id": workspace_id,
+            "workspace_name": rollup["workspace_name"],
+            "cost_usd": _float(rollup["cost"]),
+            "available_days": rollup["available_days"],
+            "unavailable_days": rollup["unavailable_days"],
+            "api_key_count": rollup["api_key_count"],
+            "active_api_key_count": rollup["active_api_key_count"],
         }
-        for workspace in set(workspace_costs) | set(workspace_tokens)
+        for workspace_id, rollup in workspace_rollups.items()
     ]
-    top_workspaces.sort(
-        key=lambda item: (item["cost_usd"], item["total_tokens"]), reverse=True
-    )
-    top_api_keys = []
-    for api_key, total_tokens in api_key_tokens.items():
-        metadata = api_key_metadata.get(api_key or "", {})
-        workspace = (
-            metadata.get("workspace_id")
-            if "workspace_id" in metadata
-            else api_key_workspaces.get(api_key)
-        )
-        workspace_id = str(workspace) if workspace else None
-        top_api_keys.append(
-            {
-                "api_key_id": api_key,
-                "api_key_name": (
-                    str(metadata.get("name") or api_key)
-                    if api_key is not None
-                    else "Unattributed API key"
-                ),
-                "workspace_id": workspace_id,
-                "workspace_name": (
-                    "Default Workspace"
-                    if workspace_id is None
-                    else workspace_names.get(workspace_id, workspace_id)
-                ),
-                "total_tokens": total_tokens,
-            }
-        )
-    top_api_keys.sort(key=lambda item: item["total_tokens"], reverse=True)
+    top_workspaces.sort(key=lambda item: item["cost_usd"], reverse=True)
 
-    if usage_totals["priority_tier_detected"]:
-        warnings.append(
-            "Anthropic Priority Tier usage detected; the Cost API does not include Priority Tier cost."
-        )
-    budget_limit = Decimal(str(monthly_budget_usd)) if monthly_budget_usd is not None else None
+    budget_limit = (
+        Decimal(str(monthly_budget_usd)) if monthly_budget_usd is not None else None
+    )
     budget_percent = (
         total_cost / budget_limit * Decimal("100")
         if budget_limit is not None and budget_limit > 0
@@ -542,23 +437,31 @@ def collect_anthropic(
     )
     return {
         "provider": "anthropic",
-        "label": "Anthropic Direct API",
+        "label": "Anthropic Workspace Cost",
         "available": True,
+        "source": "eragon_workspace_daily_snapshots",
         "mtd_cost_usd": _float(total_cost),
+        "data_complete": data_complete,
+        "data_complete_through": payload.get("data_complete_through"),
+        "missing_dates": missing_dates,
+        "workspace_count": len(workspace_rollups),
+        "period": {
+            "start_date": payload.get("start_date") or period_start,
+            "end_date": payload.get("end_date") or period_end,
+        },
         "budget": {
             "limit_usd": _float(budget_limit),
-            "percent_used": round(float(budget_percent), 2) if budget_percent is not None else None,
+            "percent_used": round(float(budget_percent), 2)
+            if budget_percent is not None
+            else None,
         },
-        "usage": usage_totals,
-        "top_models": top_models[:5],
         "top_workspaces": top_workspaces[:5],
-        "top_api_keys": top_api_keys[:5],
         "warnings": warnings,
     }
 
 
 def unavailable_snapshot(provider: str, error: str) -> dict[str, Any]:
-    label = "AWS Bedrock" if provider == "aws_bedrock" else "Anthropic Direct API"
+    label = "AWS Bedrock" if provider == "aws_bedrock" else "Anthropic Workspace Cost"
     return {
         "provider": provider,
         "label": label,
@@ -571,6 +474,8 @@ def unavailable_snapshot(provider: str, error: str) -> dict[str, Any]:
 
 def _provider_alert(snapshot: dict[str, Any], alert_percent: float) -> bool:
     if not snapshot.get("available"):
+        return True
+    if snapshot.get("data_complete") is False:
         return True
     budget_percent = (snapshot.get("budget") or {}).get("percent_used")
     if budget_percent is not None and float(budget_percent) >= alert_percent:
@@ -595,7 +500,11 @@ def build_report(
         for snapshot in (bedrock, anthropic)
         for warning in snapshot.get("warnings") or []
     ]
-    both_available = bedrock.get("available") and anthropic.get("available")
+    both_available = (
+        bedrock.get("available")
+        and anthropic.get("available")
+        and anthropic.get("data_complete") is not False
+    )
     combined = None
     if both_available:
         bedrock_cost = bedrock.get("mtd_cost_usd")
@@ -682,7 +591,10 @@ def build_slack_blocks(report: dict[str, Any]) -> list[dict[str, Any]]:
                 "type": "section",
                 "text": {"type": "mrkdwn", "text": "*AWS Bedrock*"},
                 "fields": [
-                    {"type": "mrkdwn", "text": f"*MTD cost*\n{_money(bedrock.get('mtd_cost_usd'))}"},
+                    {
+                        "type": "mrkdwn",
+                        "text": f"*MTD cost*\n{_money(bedrock.get('mtd_cost_usd'))}",
+                    },
                     {
                         "type": "mrkdwn",
                         "text": (
@@ -690,7 +602,10 @@ def build_slack_blocks(report: dict[str, Any]) -> list[dict[str, Any]]:
                             f"{budget.get('percent_used', 'unavailable')}%"
                         ),
                     },
-                    {"type": "mrkdwn", "text": f"*IAM users*\n{_tokens(iam.get('users'))}"},
+                    {
+                        "type": "mrkdwn",
+                        "text": f"*IAM users*\n{_tokens(iam.get('users'))}",
+                    },
                     {
                         "type": "mrkdwn",
                         "text": (
@@ -699,7 +614,10 @@ def build_slack_blocks(report: dict[str, Any]) -> list[dict[str, Any]]:
                         ),
                     },
                     {"type": "mrkdwn", "text": f"*Budget alarms*\n{alarm_count}"},
-                    {"type": "mrkdwn", "text": f"*Region*\n`{_escape(bedrock.get('region', '-'))}`"},
+                    {
+                        "type": "mrkdwn",
+                        "text": f"*Region*\n`{_escape(bedrock.get('region', '-'))}`",
+                    },
                 ],
             }
         )
@@ -716,28 +634,21 @@ def build_slack_blocks(report: dict[str, Any]) -> list[dict[str, Any]]:
 
     if anthropic.get("available"):
         budget = anthropic.get("budget") or {}
-        usage = anthropic.get("usage") or {}
-        top_models = anthropic.get("top_models") or []
         top_workspaces = anthropic.get("top_workspaces") or []
-        top_api_keys = anthropic.get("top_api_keys") or []
-        model_lines = [
-            f"• `{_escape(item.get('model'))}` · {_money(item.get('cost_usd'))} · {_tokens(item.get('total_tokens'))} tokens"
-            for item in top_models[:3]
-        ]
         workspace_lines = [
-            f"• *{_escape(item.get('workspace_name'))}* · {_money(item.get('cost_usd'))} · {_tokens(item.get('total_tokens'))} tokens"
+            (
+                f"• *{_escape(item.get('workspace_name'))}* · "
+                f"{_money(item.get('cost_usd'))} · "
+                f"{_tokens(item.get('available_days'))} complete day(s)"
+            )
             for item in top_workspaces[:3]
-        ]
-        api_key_lines = [
-            f"• *{_escape(item.get('api_key_name'))}* · {_tokens(item.get('total_tokens'))} tokens · {_escape(item.get('workspace_name'))}"
-            for item in top_api_keys[:3]
         ]
         blocks.extend(
             [
                 {"type": "divider"},
                 {
                     "type": "section",
-                    "text": {"type": "mrkdwn", "text": "*Anthropic Direct API*"},
+                    "text": {"type": "mrkdwn", "text": "*Anthropic Workspace Cost*"},
                     "fields": [
                         {
                             "type": "mrkdwn",
@@ -753,27 +664,26 @@ def build_slack_blocks(report: dict[str, Any]) -> list[dict[str, Any]]:
                         },
                         {
                             "type": "mrkdwn",
-                            "text": f"*Input tokens*\n{_tokens(usage.get('input_tokens'))}",
+                            "text": (
+                                "*Data complete*\n"
+                                + ("yes" if anthropic.get("data_complete") else "no")
+                            ),
                         },
                         {
                             "type": "mrkdwn",
-                            "text": f"*Output tokens*\n{_tokens(usage.get('output_tokens'))}",
+                            "text": (
+                                "*Complete through*\n"
+                                f"`{_escape(anthropic.get('data_complete_through') or 'unavailable')}`"
+                            ),
                         },
                         {
                             "type": "mrkdwn",
-                            "text": f"*Cache-read tokens*\n{_tokens(usage.get('cache_read_input_tokens'))}",
+                            "text": f"*Workspaces*\n{_tokens(anthropic.get('workspace_count'))}",
                         },
                     ],
                 },
             ]
         )
-        if model_lines:
-            blocks.append(
-                {
-                    "type": "section",
-                    "text": {"type": "mrkdwn", "text": "*Top models*\n" + "\n".join(model_lines)},
-                }
-            )
         if workspace_lines:
             blocks.append(
                 {
@@ -781,16 +691,6 @@ def build_slack_blocks(report: dict[str, Any]) -> list[dict[str, Any]]:
                     "text": {
                         "type": "mrkdwn",
                         "text": "*Top workspaces*\n" + "\n".join(workspace_lines),
-                    },
-                }
-            )
-        if api_key_lines:
-            blocks.append(
-                {
-                    "type": "section",
-                    "text": {
-                        "type": "mrkdwn",
-                        "text": "*Top API keys by usage*\n" + "\n".join(api_key_lines),
                     },
                 }
             )
@@ -803,7 +703,7 @@ def build_slack_blocks(report: dict[str, Any]) -> list[dict[str, Any]]:
                     "text": {
                         "type": "mrkdwn",
                         "text": (
-                            "*Anthropic Direct API*\nUnavailable: "
+                            "*Anthropic Workspace Cost*\nUnavailable: "
                             f"{_escape(anthropic.get('error', 'unknown error'))}"
                         ),
                     },
@@ -818,7 +718,10 @@ def build_slack_blocks(report: dict[str, Any]) -> list[dict[str, Any]]:
                 {"type": "divider"},
                 {
                     "type": "section",
-                    "text": {"type": "mrkdwn", "text": "*Warnings*\n" + "\n".join(warning_lines)},
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": "*Warnings*\n" + "\n".join(warning_lines),
+                    },
                 },
             ]
         )
@@ -833,7 +736,7 @@ def build_slack_text(report: dict[str, Any]) -> str:
     for provider in ("aws_bedrock", "anthropic"):
         snapshot = report["providers"][provider]
         label = snapshot.get("label") or (
-            "AWS Bedrock" if provider == "aws_bedrock" else "Anthropic Direct API"
+            "AWS Bedrock" if provider == "aws_bedrock" else "Anthropic Workspace Cost"
         )
         if snapshot.get("available"):
             parts.append(f"{label} {_money(snapshot.get('mtd_cost_usd'))}")
@@ -842,9 +745,7 @@ def build_slack_text(report: dict[str, Any]) -> str:
     return " · ".join(parts)
 
 
-def _resolve_slack_channel(
-    token: str, channel: str, getter: HttpGetJson
-) -> str:
+def _resolve_slack_channel(token: str, channel: str, getter: HttpGetJson) -> str:
     normalized = channel.lstrip("#")
     if normalized.startswith(("C", "G", "D")) and len(normalized) > 1:
         return normalized
@@ -860,7 +761,9 @@ def _resolve_slack_channel(
         url = f"{SLACK_API_BASE}/conversations.list?{urllib.parse.urlencode(params)}"
         payload = getter(url, {"Authorization": f"Bearer {token}"})
         if not payload.get("ok"):
-            raise RuntimeError(f"Slack conversations.list failed: {payload.get('error', 'unknown')}")
+            raise RuntimeError(
+                f"Slack conversations.list failed: {payload.get('error', 'unknown')}"
+            )
         for item in payload.get("channels") or []:
             if item.get("name") == normalized:
                 return str(item["id"])
@@ -890,18 +793,17 @@ def send_slack_message(
         {"channel": channel_id, "text": text, "blocks": blocks},
     )
     if not response.get("ok"):
-        raise RuntimeError(f"Slack chat.postMessage failed: {response.get('error', 'unknown')}")
+        raise RuntimeError(
+            f"Slack chat.postMessage failed: {response.get('error', 'unknown')}"
+        )
     return response
 
 
 def _period(now: dt.datetime) -> tuple[str, str]:
     now = now.astimezone(dt.timezone.utc)
-    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    end = (now + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return (
-        start.isoformat().replace("+00:00", "Z"),
-        end.isoformat().replace("+00:00", "Z"),
-    )
+    end = now.date() - dt.timedelta(days=1)
+    start = end.replace(day=1)
+    return start.isoformat(), end.isoformat()
 
 
 def _optional_float(name: str) -> float | None:
@@ -911,7 +813,7 @@ def _optional_float(name: str) -> float | None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Collect AWS Bedrock and Anthropic MTD usage and optionally send Slack Alert."
+        description="Collect AWS Bedrock and Anthropic workspace MTD cost and optionally send Slack Alert."
     )
     parser.add_argument("--config", help="Path to the shared env config file")
     parser.add_argument(
@@ -949,7 +851,9 @@ def main(argv: list[str] | None = None) -> int:
         budget_name = os.environ["BEDROCK_USAGE_BUDGET_NAME"]
         customer_path = os.environ["BEDROCK_USAGE_CUSTOMER_PATH"]
         region = os.environ.get("BEDROCK_USAGE_AWS_REGION", "us-east-1")
-        credential_path = os.environ.get("BEDROCK_USAGE_OPERATOR_CREDENTIALS", "").strip()
+        credential_path = os.environ.get(
+            "BEDROCK_USAGE_OPERATOR_CREDENTIALS", ""
+        ).strip()
         bedrock = collect_bedrock(
             account_id=account_id,
             budget_name=budget_name,
@@ -962,10 +866,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         anthropic = collect_anthropic(
-            admin_key=os.environ.get("ANTHROPIC_ADMIN_API_KEY", "").strip(),
+            customer_token=os.environ.get("ERAGON_CUSTOMER_TOKEN", "").strip(),
             period_start=period_start,
             period_end=period_end,
             monthly_budget_usd=_optional_float("ANTHROPIC_MONTHLY_BUDGET_USD"),
+            api_base=os.environ.get("ERAGON_KEYS_API_BASE", ERAGON_KEYS_API_BASE),
         )
     except Exception as exc:
         anthropic = unavailable_snapshot("anthropic", str(exc))
