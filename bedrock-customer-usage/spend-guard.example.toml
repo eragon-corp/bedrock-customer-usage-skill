@@ -1,0 +1,58 @@
+# Spend guard for one customer's direct Bedrock credentials.
+# Copy, fill in, and keep the real file out of git. See SPEND_GUARD.md.
+
+[guard]
+name = "example-customer"
+# Exactly one folder under /bedrock-customers/. The guard refuses anything else.
+customer_path = "/bedrock-customers/example-customer/"
+# Optional. When the path holds several customers, count and stop only the
+# users whose `customer` tag has this value.
+# customer_tag = "example-customer"
+
+# Spend is counted from here on (UTC).
+window_start = "2026-01-01T00:00:00Z"
+cap_usd = 200000
+# Stop a little early: spend between two runs is not prevented.
+stop_at_usd = 195000
+
+# "dry-run" reports what it would do and changes nothing.
+mode = "dry-run"
+
+# Stop the customer if spend could not be measured for this long.
+fail_closed_minutes = 15
+# Log records older than this are treated as complete and not read again.
+settle_lag_minutes = 10
+bucket_minutes = 5
+
+# Every region the customer may call needs Bedrock invocation logging to
+# CloudWatch Logs, and an entry here. A region that is not listed is not counted.
+[[guard.log_groups]]
+region = "us-east-1"
+name = "/aws/bedrock/invocations"
+
+[[guard.log_groups]]
+region = "us-west-2"
+name = "/aws/bedrock/invocations"
+
+[state]
+# Local runs: a file. Lambda: backend = "ssm", parameter = "...", region = "...".
+backend = "file"
+path = "./spend-guard-state.json"
+
+# Optional. One CloudWatch data point per run, so an alarm can say the guard
+# itself stopped running.
+# [heartbeat]
+# namespace = "BedrockSpendGuard"
+# region = "us-east-1"
+
+# USD per one million tokens, at the price the cap is written in. The key is
+# the model id without routing prefix or version: both
+# "arn:...:inference-profile/global.anthropic.claude-example" and
+# "anthropic.claude-example-20260101-v1:0" use "anthropic.claude-example".
+# A model with no entry is charged the highest rate listed here.
+# THESE NUMBERS ARE PLACEHOLDERS. Replace them with the agreed prices.
+[prices."anthropic.claude-example"]
+input = 0.0
+output = 0.0
+cache_read = 0.0
+cache_write = 0.0

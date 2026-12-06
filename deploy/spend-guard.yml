@@ -1,0 +1,255 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Bedrock spend guard for one customer path. A scheduled Lambda measures the
+  customer's spend from Bedrock invocation logs and switches their credentials
+  off at the stop line. Deploy with deploy/deploy_spend_guard.sh.
+
+Parameters:
+  GuardName:
+    Type: String
+    AllowedPattern: "^[A-Za-z0-9-]{1,40}$"
+    Description: Same as guard.name in the config.
+  CustomerPath:
+    Type: String
+    AllowedPattern: "^/bedrock-customers/[A-Za-z0-9._-]+/$"
+    Description: >
+      The one IAM path this guard may act on. Same as guard.customer_path.
+  ConfigToml:
+    Type: String
+    Description: The guard config (TOML text). No secrets belong in it.
+  LogGroupArns:
+    Type: CommaDelimitedList
+    Description: >
+      ARN of every Bedrock invocation log group in the config, each ending in
+      ":*" (arn:aws:logs:<region>:<account>:log-group:<name>:*).
+  ScheduleExpression:
+    Type: String
+    Default: rate(5 minutes)
+  HeartbeatNamespace:
+    Type: String
+    Default: BedrockSpendGuard
+    Description: Same as heartbeat.namespace in the config.
+  AlarmTopicArn:
+    Type: String
+    Default: ""
+    Description: SNS topic for the alarms. Empty means the alarms notify nobody.
+  LogRetentionDays:
+    Type: Number
+    Default: 365
+    AllowedValues: [365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+
+Conditions:
+  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
+
+Resources:
+  StopPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "BedrockSpendGuardStop-${GuardName}"
+      Description: Attached by the spend guard to stop a customer user. Denies all of Bedrock.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: SpendGuardStop
+            Effect: Deny
+            Action: "bedrock:*"
+            Resource: "*"
+
+  StateParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/bedrock-spend-guard/${GuardName}/state"
+      Type: String
+      Value: "{}"
+      Description: Spend guard progress. Written by the guard on every run.
+
+  FunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/bedrock-spend-guard-${GuardName}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "bedrock-spend-guard-${GuardName}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: spend-guard
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${FunctionLogGroup.Arn}"
+              - Sid: FindCustomerUsers
+                Effect: Allow
+                Action: iam:ListUsers
+                Resource: "*"
+              - Sid: ReadAndSwitchOffCustomerCredentials
+                Effect: Allow
+                Action:
+                  - iam:ListUserTags
+                  - iam:ListAccessKeys
+                  - iam:ListServiceSpecificCredentials
+                  - iam:UpdateAccessKey
+                  - iam:UpdateServiceSpecificCredential
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:user${CustomerPath}*"
+              - Sid: AttachOnlyTheStopPolicy
+                Effect: Allow
+                Action: iam:AttachUserPolicy
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:user${CustomerPath}*"
+                Condition:
+                  ArnEquals:
+                    "iam:PolicyARN": !Ref StopPolicy
+              - Sid: QueryInvocationLogs
+                Effect: Allow
+                Action: logs:StartQuery
+                Resource: !Ref LogGroupArns
+              - Sid: ReadQueryResults
+                Effect: Allow
+                Action: logs:GetQueryResults
+                Resource: "*"
+              - Sid: KeepState
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/bedrock-spend-guard/${GuardName}/state"
+              - Sid: SendHeartbeat
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    "cloudwatch:namespace": !Ref HeartbeatNamespace
+
+  Function:
+    Type: AWS::Lambda::Function
+    DependsOn: FunctionLogGroup
+    Properties:
+      FunctionName: !Sub "bedrock-spend-guard-${GuardName}"
+      Description: !Sub "Stops Bedrock credentials under ${CustomerPath} at the spend stop line."
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt FunctionRole.Arn
+      Timeout: 300
+      MemorySize: 256
+      # One run at a time: two runs must never write the state together.
+      ReservedConcurrentExecutions: 1
+      Environment:
+        Variables:
+          BEDROCK_SPEND_GUARD_CONFIG: !Ref ConfigToml
+      Code:
+        # A placeholder. deploy_spend_guard.sh uploads bedrock_spend_guard.py
+        # as index.py straight after the stack is made.
+        ZipFile: |
+          def lambda_handler(event, context):
+              raise RuntimeError("spend guard code has not been uploaded yet")
+
+  Schedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "bedrock-spend-guard-${GuardName}"
+      ScheduleExpression: !Ref ScheduleExpression
+      State: ENABLED
+      Targets:
+        - Id: guard
+          Arn: !GetAtt Function.Arn
+
+  SchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Function
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Schedule.Arn
+
+  NotRunningAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "bedrock-spend-guard-${GuardName}-not-running"
+      AlarmDescription: The spend guard has not reported for 15 minutes. Nothing is watching this customer's spend.
+      Namespace: !Ref HeartbeatNamespace
+      MetricName: Heartbeat
+      Dimensions:
+        - Name: Guard
+          Value: !Ref GuardName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+  BlindAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "bedrock-spend-guard-${GuardName}-cannot-measure"
+      AlarmDescription: The spend guard ran but could not measure spend. It stops the customer if this lasts.
+      Namespace: !Ref HeartbeatNamespace
+      MetricName: MeasurementOk
+      Dimensions:
+        - Name: Guard
+          Value: !Ref GuardName
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+  StoppedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "bedrock-spend-guard-${GuardName}-stopped-customer"
+      AlarmDescription: The spend guard decided to stop this customer (stop line reached, or blind too long).
+      Namespace: !Ref HeartbeatNamespace
+      MetricName: StopWanted
+      Dimensions:
+        - Name: Guard
+          Value: !Ref GuardName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+  ErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "bedrock-spend-guard-${GuardName}-errors"
+      AlarmDescription: A spend guard run failed, or a stop action failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref Function
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+Outputs:
+  FunctionName:
+    Value: !Ref Function
+  StopPolicyArn:
+    Value: !Ref StopPolicy
+  StateParameter:
+    Value: !Ref StateParameter
