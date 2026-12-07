@@ -86,6 +86,8 @@ class FakeAws:
         self.metrics: list[dict] = []
         self.queries: dict[str, dict] = {}
         self.page_size = 100
+        self.price_list: dict[tuple[str, str], list[tuple[str, float]]] = {}
+        self.ssm: dict[str, str] = {}
         self.now = None  # set by the test case before each run
 
     # -- test helpers --
@@ -108,14 +110,18 @@ class FakeAws:
         return self.users[name]
 
     def spend(self, user, when, input=0, output=0, cache_read=0, cache_write=0,
-              model=OPUS, delivered=None):
+              model=OPUS, delivered=None, write_5m=0, write_1h=0):
         """A call at `when`. Its log record can be read from `delivered` on."""
         arn = user if user.startswith("arn:") else self.users[user]["Arn"]
         self.records.append(
             {"time": when, "principal": arn, "model": model,
              "delivered": when if delivered is None else delivered,
-             "tokens": [input, output, cache_read, cache_write]}
+             "tokens": [input, output, cache_read, cache_write, write_5m, write_1h]}
         )
+
+    def list_price(self, name, region, rows):
+        """Price List entries: rows of (usagetype, USD per 1M tokens)."""
+        self.price_list.setdefault((name, region), []).extend(rows)
 
     def active_credentials(self):
         return [
@@ -189,6 +195,7 @@ class FakeAws:
         assert " as output," not in text and " as input," not in text, text
         marker = text.split("like '", 1)[1].split("'", 1)[0]
         minutes = int(text.split("bin(", 1)[1].split("m)", 1)[0])
+        long_from = int(text.split("cwTok) / ", 1)[1].split(")", 1)[0])
         groups: dict[tuple, list[int]] = {}
         for record in self.records:
             # Like CloudWatch, both ends of the time range are inclusive.
@@ -199,22 +206,50 @@ class FakeAws:
             if marker not in record["principal"]:
                 continue
             bucket = record["time"] - record["time"] % (minutes * 60)
-            key = (record["principal"], record["model"], bucket)
-            totals = groups.setdefault(key, [0, 0, 0, 0, 0])
+            tokens = record["tokens"]
+            long = min((tokens[0] + tokens[2] + tokens[3]) // long_from, 1)
+            key = (record["principal"], record["model"], long, bucket)
+            totals = groups.setdefault(key, [0] * 7)
             totals[0] += 1
             for index, value in enumerate(record["tokens"]):
                 totals[index + 1] += value
         results = []
-        for (principal, model, bucket), totals in groups.items():
+        for (principal, model, long, bucket), totals in groups.items():
             stamp = dt.datetime.fromtimestamp(bucket, dt.timezone.utc).strftime(
                 "%Y-%m-%d %H:%M:%S.000"
             )
-            row = {"principal": principal, "modelId": model, "bucket": stamp,
-                   "calls": totals[0], "inputTokens": totals[1],
-                   "outputTokens": totals[2], "cacheReadTokens": totals[3],
-                   "cacheWriteTokens": totals[4]}
+            row = {"principal": principal, "modelId": model, "longCtx": long,
+                   "bucket": stamp, "calls": totals[0]}
+            row.update(zip(guard.QUERY_COLUMNS, totals[1:]))
             results.append([{"field": k, "value": str(v)} for k, v in row.items()])
         return {"status": "Complete", "results": results[: query["limit"]]}
+
+    def _pricing_GetProducts(self, region, params):
+        assert region == "us-east-1"
+        filters = {f["Field"]: f["Value"] for f in params["Filters"]}
+        rows = self.price_list.get((filters["model"], filters["regionCode"]), [])
+        items = [
+            json.dumps({
+                "product": {"attributes": {"usagetype": usagetype}},
+                "terms": {"OnDemand": {"t": {"priceDimensions": {"d": {
+                    "unit": "1M tokens", "pricePerUnit": {"USD": str(rate)}}}}}},
+            })
+            for usagetype, rate in rows
+        ]
+        return {"PriceList": items}
+
+    def _ssm_GetParameter(self, region, params):
+        if params["Name"] not in self.ssm:
+            raise RuntimeError("ParameterNotFound (test)")
+        return {"Parameter": {"Value": self.ssm[params["Name"]]}}
+
+    def _iam_DetachUserPolicy(self, region, params):
+        self.writes.append(("DetachUserPolicy", params))
+        attached = self.users[params["UserName"]]["Attached"]
+        if params["PolicyArn"] not in attached:
+            raise RuntimeError("NoSuchEntity (test)")
+        attached.remove(params["PolicyArn"])
+        return {}
 
     def _cloudwatch_PutMetricData(self, region, params):
         self.metrics.append(params)
@@ -226,10 +261,23 @@ class GuardTestCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state_path = str(Path(self.tmp.name) / "state.json")
+        self.limits_path = str(Path(self.tmp.name) / "limits.json")
         self.aws = FakeAws()
+        guard._PRICE_CACHE.clear()
+        self.extra = ""
+
+    def set_limits(self, limits):
+        Path(self.limits_path).write_text(
+            limits if isinstance(limits, str) else json.dumps(limits)
+        )
 
     def cfg(self, **overrides):
-        return guard.parse_config(config_text(self.state_path, **overrides))
+        text = config_text(self.state_path, **overrides)
+        extra = self.extra + f'\n[limits]\nbackend = "file"\npath = "{self.limits_path}"\n'
+        # Extra [guard] keys go right after the [guard] header.
+        guard_keys, _, tables = extra.partition("\n[")
+        text = text.replace("[guard]\n", "[guard]\n" + guard_keys + "\n", 1)
+        return guard.parse_config(text + "\n[" + tables)
 
     def run_guard(self, now, **overrides):
         self.aws.now = now
@@ -590,11 +638,296 @@ class HeartbeatTests(GuardTestCase):
 class PricingTests(unittest.TestCase):
     def test_prices_are_exact_decimals(self):
         cfg = guard.parse_config(config_text("/tmp/x"))
-        total, by_model, unpriced = guard.price_tokens(
-            cfg, {"anthropic.claude-big": [1, 1, 1, 1]}
+        total, by_model, unpriced, _ = guard.price_tokens(
+            cfg, FakeAws(), {"us-east-1|global|anthropic.claude-big|0": [1, 1, 1, 1, 0, 0]}, 0
         )
         self.assertEqual(total, Decimal("0.0000735"))
         self.assertEqual(unpriced, [])
+
+    def test_price_list_names(self):
+        for model, name in (
+            ("anthropic.claude-opus-4-8", "Claude Opus 4.8"),
+            ("anthropic.claude-opus-5", "Claude Opus 5"),
+            ("anthropic.claude-haiku-5-5", "Claude Haiku 5.5"),
+            ("anthropic.claude-3-5-sonnet", "Claude 3.5 Sonnet"),
+            ("anthropic.claude-mythos-preview", "Claude Mythos Preview"),
+            ("vendor.other", None),
+        ):
+            with self.subTest(model=model):
+                self.assertEqual(guard.price_list_name(model), name)
+
+    def test_both_usage_type_spellings_are_read(self):
+        for usagetype, slot in (
+            ("USE1-MP:USE1_input_tokens_global_standard-Units", ("global", "0", "input")),
+            ("USE1-MP:USE1_output_tokens_standard-Units", ("regional", "0", "output")),
+            ("USE1-MP:USE1_cache_write_tokens_1h_global_standard-Units",
+             ("global", "0", "cache_write_1h")),
+            ("USE1-MP:USE1_cache_write_tokens_long_ctx_global_standard-Units",
+             ("global", "1", "cache_write_5m")),
+            ("USE1-MP:USE1_cache_read_tokens_standard-Units", ("regional", "0", "cache_read")),
+            ("USE1-MP:USE1_input_tokens_global_batch-Units", None),
+            ("APS1-CacheWrite1hInputTokenCount_Global-Units",
+             ("global", "0", "cache_write_1h")),
+            ("APS1-CacheReadInputTokenCount-Units", ("regional", "0", "cache_read")),
+            ("APS1-InputTokenCount_Global-Units", ("global", "0", "input")),
+            ("APS1-Reserved_1Month_InputTPM_Global-Units", None),
+        ):
+            with self.subTest(usagetype=usagetype):
+                self.assertEqual(guard._rate_slot(usagetype), slot)
+
+
+NEW = f"arn:aws:bedrock:ap-southeast-1:{ACCOUNT}:inference-profile/global.anthropic.claude-new-9"
+NEW_US = f"arn:aws:bedrock:us-east-1:{ACCOUNT}:inference-profile/us.anthropic.claude-new-9"
+
+
+class PriceListTests(GuardTestCase):
+    """Each call is priced by its real model, region and routing."""
+
+    def setUp(self):
+        super().setUp()
+        self.aws.add_user("alice")
+        self.aws.list_price("Claude New 9", "ap-southeast-1", [
+            ("APS1_input_tokens_global_standard-Units", 2),
+            ("APS1_output_tokens_global_standard-Units", 10),
+            ("APS1_cache_read_tokens_global_standard-Units", 0.2),
+            ("APS1_cache_write_tokens_global_standard-Units", 2.5),
+            ("APS1_cache_write_tokens_1h_global_standard-Units", 4),
+            ("APS1_input_tokens_long_ctx_global_standard-Units", 4),
+            ("APS1_output_tokens_long_ctx_global_standard-Units", 15),
+            ("APS1_input_tokens_global_batch-Units", 1),
+        ])
+
+    def test_a_new_model_is_priced_from_the_price_list(self):
+        for minute in range(10):  # ten calls, each well under long context
+            self.aws.spend("alice", START + 60 * minute, 100_000, 100_000, 100_000, model=NEW)
+        report = self.run_guard(START + 3600)
+        # 1M each: $2 input + $10 output + $0.2 cache read
+        self.assertEqual(report["spend_usd"], "12.20")
+        self.assertEqual(report["unpriced_models"], [])
+        self.assertEqual(
+            report["price_sources"]["ap-southeast-1|global|anthropic.claude-new-9|0"],
+            "price-list",
+        )
+
+    def test_cache_writes_use_the_split_when_the_log_has_it(self):
+        # 3M written: 1M said 5-minute, 1M said 1-hour, 1M not said (1-hour rate).
+        for minute in range(20):
+            self.aws.spend("alice", START + 60 * minute, cache_write=150_000,
+                           write_5m=50_000, write_1h=50_000, model=NEW)
+        report = self.run_guard(START + 3600)
+        self.assertEqual(report["spend_usd"], "10.50")  # 2.5 + 4 + 4
+
+    def test_a_long_prompt_is_priced_at_the_long_context_rate(self):
+        self.aws.spend("alice", START + 60, input=150_000, cache_read=60_000,
+                       output=1_000_000, model=NEW)  # 210k prompt
+        self.aws.spend("alice", START + 90, input=100_000, output=0, model=NEW)
+        report = self.run_guard(START + 3600)
+        # long: 0.15M*$4 + 0.06M*$0.4 (no long cache-read price: normal 0.2
+        # times the 2x long input markup) + 1M*$15; short: 0.1M*$2
+        self.assertEqual(report["spend_usd"], "15.82")
+
+    def test_regional_routing_without_a_regional_price_is_global_plus_ten_percent(self):
+        self.aws.list_price("Claude New 9", "us-east-1", [
+            ("USE1_input_tokens_global_standard-Units", 2),
+            ("USE1_output_tokens_global_standard-Units", 10),
+        ])
+        self.aws.spend("alice", START + 60, output=1_000_000, model=NEW_US)
+        report = self.run_guard(START + 3600)
+        self.assertEqual(report["spend_usd"], "11.00")
+
+    def test_a_config_price_replaces_the_price_list(self):
+        self.aws.spend("alice", START + 60, output=1_000_000, model=NEW)
+        self.extra = ""
+        text_extra = (
+            '\n[prices."anthropic.claude-new-9"]\ninput = 1\noutput = 8.8\n'
+            "cache_read = 0.1\ncache_write = 1.25\n"
+        )
+        self.aws.now = START + 3600
+        cfg = guard.parse_config(config_text(self.state_path) + text_extra)
+        report = guard.run_guard(cfg, self.aws, now=START + 3600, sleep=lambda s: None)
+        self.assertEqual(report["spend_usd"], "8.80")
+
+    def test_the_price_list_is_read_once_and_kept(self):
+        self.aws.spend("alice", START + 60, output=1_000_000, model=NEW)
+        self.run_guard(START + 3600)
+        self.run_guard(START + 3900)
+        self.assertEqual(self.aws.calls.count(("pricing", "GetProducts")), 1)
+
+    def test_a_price_list_outage_uses_the_kept_prices(self):
+        self.aws.spend("alice", START + 60, output=1_000_000, model=NEW)
+        self.run_guard(START + 3600)
+        self.aws.fail.add("GetProducts")
+        report = self.run_guard(START + 3600 + guard.PRICE_CACHE_SECONDS + 60)
+        self.assertEqual(report["spend_usd"], "10.00")
+
+    def test_a_price_list_outage_with_nothing_kept_is_blind(self):
+        self.aws.spend("alice", START + 60, output=1_000_000, model=NEW)
+        self.aws.fail.add("GetProducts")
+        report = self.run_guard(START + 3600)
+        self.assertFalse(report["measured"])
+
+
+class PeriodTests(unittest.TestCase):
+    def at(self, text):
+        return int(dt.datetime.fromisoformat(text).timestamp())
+
+    def test_monthly_periods_keep_the_day_and_time(self):
+        start = self.at("2026-12-06T23:34:25+00:00")
+        for now, expected in (
+            ("2026-12-06T23:34:25+00:00", ("2026-12-06T23:34:25+00:00", "2027-01-06T23:34:25+00:00")),
+            ("2027-01-06T23:34:24+00:00", ("2026-12-06T23:34:25+00:00", "2027-01-06T23:34:25+00:00")),
+            ("2027-01-06T23:34:25+00:00", ("2027-01-06T23:34:25+00:00", "2027-02-06T23:34:25+00:00")),
+            ("2027-03-01T00:00:00+00:00", ("2027-02-06T23:34:25+00:00", "2027-03-06T23:34:25+00:00")),
+        ):
+            with self.subTest(now=now):
+                got = guard.current_period(start, "monthly", self.at(now))
+                self.assertEqual(got, tuple(self.at(t) for t in expected))
+
+    def test_a_month_end_start_uses_the_last_day_of_short_months(self):
+        start = self.at("2027-01-31T00:00:00+00:00")
+        got = guard.current_period(start, "monthly", self.at("2027-03-01T00:00:00+00:00"))
+        self.assertEqual(got, (self.at("2027-02-28T00:00:00+00:00"),
+                               self.at("2027-03-31T00:00:00+00:00")))
+
+
+class AlertTests(GuardTestCase):
+    def values(self):
+        return {m["MetricName"]: m["Value"] for m in self.aws.metrics[-1]["MetricData"]}
+
+    def test_quota_alert_at_the_threshold(self):
+        self.aws.add_user("alice")
+        self.aws.spend("alice", START + 60, output=1_500_000)  # $75 of $100
+        self.assertEqual(self.values_after(START + 3600)["QuotaAlert"], 0.0)
+        self.aws.spend("alice", START + 3700, output=100_000)  # $80
+        values = self.values_after(START + 4500)
+        self.assertEqual(values["QuotaAlert"], 1.0)
+        self.assertEqual(values["UsedFraction"], 0.8)
+
+    def values_after(self, now, **limits):
+        if limits:
+            self.set_limits(limits)
+        self.run_guard(now)
+        return self.values()
+
+    def test_spend_per_hour_alert_is_hot_fixable(self):
+        self.aws.add_user("alice")
+        self.set_limits({"cap_usd": 10_000, "alert_usd_per_hour": 100})
+        for minute in range(0, 135, 5):
+            self.aws.spend("alice", START + minute * 60, output=60_000)  # $3 per 5 minutes
+        report = None
+        for minute in range(5, 125, 5):
+            report = self.run_guard(START + minute * 60)
+        self.assertEqual(report["usd_per_hour"], "36.00")
+        self.assertEqual(self.values()["BurnAlert"], 0.0)
+        self.set_limits({"cap_usd": 10_000, "alert_usd_per_hour": 30})
+        self.run_guard(START + 130 * 60)
+        self.assertEqual(self.values()["BurnAlert"], 1.0)
+
+
+class LimitsTests(GuardTestCase):
+    """Cap, stop line and window can be changed at run time, and the quota
+    can refresh. The guard re-opens what it closed itself."""
+
+    def setUp(self):
+        super().setUp()
+        self.aws.add_user("alice", keys=("Active", "Inactive"), bearer=("Active",))
+        self.extra = "auto_resume = true"
+
+    def test_raising_the_cap_at_run_time_reopens_the_customer(self):
+        self.aws.spend("alice", START + 60, output=2_000_000)  # $100
+        self.assertEqual(self.run_guard(START + 3600)["stop_reason"], "cap")
+        self.assertEqual(self.aws.active_credentials(), [])
+        self.set_limits({"cap_usd": 300})
+        report = self.run_guard(START + 3660)
+        self.assertEqual(report["limits_source"], "override")
+        self.assertEqual(report["stop_at_usd"], "290")  # keeps the $10 margin
+        self.assertTrue(report["resumed"])
+        self.assertEqual(self.aws.users["alice"]["Attached"], [])
+        # Only what the guard switched off comes back on.
+        self.assertEqual(
+            [k["Status"] for k in self.aws.users["alice"]["Keys"]], ["Active", "Inactive"]
+        )
+        self.assertEqual(self.aws.users["alice"]["Bearer"][0]["Status"], "Active")
+
+    def test_without_auto_resume_nothing_is_reopened(self):
+        self.extra = ""
+        self.aws.spend("alice", START + 60, output=2_000_000)
+        self.run_guard(START + 3600)
+        self.set_limits({"cap_usd": 300})
+        report = self.run_guard(START + 3660)
+        self.assertNotIn("resumed", report)
+        self.assertEqual(self.aws.active_credentials(), [])
+
+    def test_the_quota_refreshes_every_period(self):
+        self.set_limits({"refresh": 1})
+        self.aws.spend("alice", START + 60, output=2_000_000)  # $100 on day 1
+        self.assertEqual(self.run_guard(START + 3600)["stop_reason"], "cap")
+        report = self.run_guard(START + 86400 + 600)  # day 2: a fresh quota
+        self.assertEqual(report["spend_usd"], "0.00")
+        self.assertTrue(report["resumed"])
+        self.assertEqual(len(self.aws.active_credentials()), 2)
+        self.assertEqual(report["period_start"], "2026-01-02T00:00:00+00:00")
+        self.aws.spend("alice", START + 86400 + 700, output=2_000_000)
+        self.assertEqual(self.run_guard(START + 86400 + 4000)["stop_reason"], "cap")
+
+    def test_the_window_end_stops_and_moving_it_reopens(self):
+        self.set_limits({"window_end": "2026-01-01T02:00:00Z"})
+        self.assertIsNone(self.run_guard(START + 3600)["stop_reason"])
+        report = self.run_guard(START + 7200)
+        self.assertEqual(report["stop_reason"], "outside-window")
+        self.assertEqual(self.aws.active_credentials(), [])
+        self.set_limits({"window_end": "2026-02-01T00:00:00Z"})
+        self.assertTrue(self.run_guard(START + 7300)["resumed"])
+
+    def test_a_bad_override_keeps_the_last_good_one_and_says_so(self):
+        self.aws.spend("alice", START + 60, output=2_000_000)  # $100
+        self.set_limits({"cap_usd": 300})
+        self.assertIsNone(self.run_guard(START + 3600)["stop_reason"])
+        for bad in ('{"cap_usd": 5, "stop_at_usd": 50}', "{not json", '{"cap": 1}'):
+            with self.subTest(bad=bad):
+                self.set_limits(bad)
+                report = self.run_guard(START + 3700)
+                self.assertEqual(report["cap_usd"], "300")
+                self.assertEqual(report["limits_source"], "last accepted override")
+                self.assertTrue(any("not applied" in w for w in report["warnings"]))
+                values = {m["MetricName"]: m["Value"] for m in self.aws.metrics[-1]["MetricData"]}
+                self.assertEqual(values["LimitsOk"], 0.0)
+                self.assertEqual(len(self.aws.active_credentials()), 2)
+
+    def test_a_key_a_person_switched_off_stays_off(self):
+        self.aws.spend("alice", START + 60, output=2_000_000)
+        self.run_guard(START + 3600)
+        # Switched off by the guard; then a person deletes the bearer key.
+        self.aws.users["alice"]["Bearer"].clear()
+        self.set_limits({"cap_usd": 300})
+        report = self.run_guard(START + 3660)
+        self.assertTrue(report["resumed"])
+        self.assertEqual([k["Status"] for k in self.aws.users["alice"]["Keys"]],
+                         ["Active", "Inactive"])
+
+    def test_set_limits_changes_one_number_and_refuses_a_bad_one(self):
+        cfg = self.cfg()
+        out = guard.change_limits(cfg, self.aws, '{"cap_usd": 500, "refresh": "monthly"}')
+        self.assertEqual(out["stop_at_usd"], "490")
+        guard.change_limits(cfg, self.aws, '{"alert_usd_per_hour": 50}')
+        self.assertEqual(
+            json.loads(Path(self.limits_path).read_text()),
+            {"cap_usd": 500, "refresh": "monthly", "alert_usd_per_hour": 50},
+        )
+        before = Path(self.limits_path).read_text()
+        for bad in ('{"stop_at_usd": 900}', '{"refresh": "weekly"}', '{"cap": 1}', "[]"):
+            with self.subTest(bad=bad), self.assertRaises((guard.ConfigError, ValueError)):
+                guard.change_limits(cfg, self.aws, bad)
+        self.assertEqual(Path(self.limits_path).read_text(), before)
+        guard.change_limits(cfg, self.aws, '{"cap_usd": null}')
+        self.assertNotIn("cap_usd", json.loads(Path(self.limits_path).read_text()))
+
+    def test_check_limits_command_validates_without_writing(self):
+        cfg = self.cfg()
+        merged = guard.merge_limits(cfg, {"cap_usd": 500, "window_end": "2027-01-01T00:00:00Z"})
+        self.assertEqual(merged["stop_at_usd"], Decimal(490))
+        with self.assertRaises(guard.ConfigError):
+            guard.merge_limits(cfg, {"window_end": "2025-01-01T00:00:00Z"})
 
 
 if __name__ == "__main__":

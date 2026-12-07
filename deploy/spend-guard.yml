@@ -63,6 +63,16 @@ Resources:
       Value: "{}"
       Description: Spend guard progress. Written by the guard on every run.
 
+  LimitsParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/bedrock-spend-guard/${GuardName}/limits"
+      Type: String
+      Value: "{}"
+      Description: >
+        Run-time limits laid over the deployed config (cap, stop line, window,
+        refresh, alert thresholds). Change with bedrock_spend_guard.py --set-limits.
+
   FunctionLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -104,9 +114,11 @@ Resources:
                   - iam:UpdateAccessKey
                   - iam:UpdateServiceSpecificCredential
                 Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:user${CustomerPath}*"
-              - Sid: AttachOnlyTheStopPolicy
+              - Sid: AttachOrDetachOnlyTheStopPolicy
                 Effect: Allow
-                Action: iam:AttachUserPolicy
+                Action:
+                  - iam:AttachUserPolicy
+                  - iam:DetachUserPolicy
                 Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:user${CustomerPath}*"
                 Condition:
                   ArnEquals:
@@ -125,6 +137,14 @@ Resources:
                   - ssm:GetParameter
                   - ssm:PutParameter
                 Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/bedrock-spend-guard/${GuardName}/state"
+              - Sid: ReadLimits
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/bedrock-spend-guard/${GuardName}/limits"
+              - Sid: ReadPriceList
+                Effect: Allow
+                Action: pricing:GetProducts
+                Resource: "*"
               - Sid: SendHeartbeat
                 Effect: Allow
                 Action: cloudwatch:PutMetricData
@@ -246,6 +266,87 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
 
+  QuotaAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "bedrock-spend-guard-${GuardName}-quota-used"
+      AlarmDescription: >
+        The customer has used the alert share of this period's quota
+        (alert_at_fraction, 0.8 unless changed). See the UsedFraction metric.
+      Namespace: !Ref HeartbeatNamespace
+      MetricName: QuotaAlert
+      Dimensions:
+        - Name: Guard
+          Value: !Ref GuardName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+      OKActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+  BurnAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "bedrock-spend-guard-${GuardName}-spend-per-hour"
+      AlarmDescription: >
+        The customer's spend over the last hour is at or above
+        alert_usd_per_hour. See the UsdPerHour metric.
+      Namespace: !Ref HeartbeatNamespace
+      MetricName: BurnAlert
+      Dimensions:
+        - Name: Guard
+          Value: !Ref GuardName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+      OKActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+  SettingsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "bedrock-spend-guard-${GuardName}-bad-limits-or-price"
+      AlarmDescription: >
+        A run-time limits change was not valid (the last good one stays in
+        force), or a model has no price (charged at the highest rate).
+      Metrics:
+        - Id: bad
+          Expression: "IF(limits < 1, 1, 0) + IF(unpriced > 0, 1, 0)"
+          ReturnData: true
+        - Id: limits
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Ref HeartbeatNamespace
+              MetricName: LimitsOk
+              Dimensions:
+                - Name: Guard
+                  Value: !Ref GuardName
+            Period: 300
+            Stat: Minimum
+        - Id: unpriced
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Ref HeartbeatNamespace
+              MetricName: UnpricedModels
+              Dimensions:
+                - Name: Guard
+                  Value: !Ref GuardName
+            Period: 300
+            Stat: Maximum
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
 Outputs:
   FunctionName:
     Value: !Ref Function
@@ -253,3 +354,5 @@ Outputs:
     Value: !Ref StopPolicy
   StateParameter:
     Value: !Ref StateParameter
+  LimitsParameter:
+    Value: !Ref LimitsParameter

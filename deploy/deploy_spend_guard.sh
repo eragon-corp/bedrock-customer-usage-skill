@@ -31,7 +31,7 @@ done
   echo "--config, --region and --log-group-arns are required" >&2; exit 2; }
 
 # Validate the config with the guard's own parser, and read the names from it.
-read -r NAME CUSTOMER_PATH NAMESPACE STATE_BACKEND STATE_PARAM MODE < <(
+read -r NAME CUSTOMER_PATH NAMESPACE STATE_BACKEND STATE_PARAM MODE LIMITS_PARAM < <(
   python3 -I - "$GUARD_PY" "$CONFIG" <<'PY'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("guard", sys.argv[1])
@@ -40,13 +40,17 @@ spec.loader.exec_module(guard)
 cfg = guard.parse_config(open(sys.argv[2], encoding="utf-8").read())
 print(cfg["name"], cfg["customer_path"],
       (cfg["heartbeat"] or {}).get("namespace", "-"),
-      cfg["state"]["backend"], cfg["state"].get("parameter", "-"), cfg["mode"])
+      cfg["state"]["backend"], cfg["state"].get("parameter", "-"), cfg["mode"],
+      (cfg["limits_store"] or {}).get("parameter", "-"))
 PY
 )
 [[ "$STATE_BACKEND" == "ssm" && "$STATE_PARAM" == "/bedrock-spend-guard/$NAME/state" ]] || {
   echo "config needs [state] backend = \"ssm\", parameter = \"/bedrock-spend-guard/$NAME/state\"" >&2
   exit 2; }
 [[ "$NAMESPACE" != "-" ]] || { echo "config needs a [heartbeat] section" >&2; exit 2; }
+[[ "$LIMITS_PARAM" == "/bedrock-spend-guard/$NAME/limits" ]] || {
+  echo "config needs [limits] backend = \"ssm\", parameter = \"/bedrock-spend-guard/$NAME/limits\"" >&2
+  exit 2; }
 
 STACK="bedrock-spend-guard-$NAME"
 TAGS=("Project=bedrock-spend-guard" "Guard=$NAME")
