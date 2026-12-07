@@ -48,10 +48,8 @@ above the stop line it stops a re-enabled key again on its next run.
   ap-southeast-1): input, output and cache-write tokens were within 0.2%;
   cache-read was within 0.2% for one model, 10% high for another and 8% low
   for a third (a small one). Without the fallback it was up to 70% low.
-- **Cache writes are one price.** The log does not separate 5-minute from
-  1-hour cache writes. Put the higher price in the table.
-- **Prices are yours to keep right.** A model missing from the table is
-  charged at the table's highest rate, and the report names it.
+- **A model AWS does not list** is charged at the highest rate priced in
+  that run, and the `bad-limits-or-price` alarm fires.
 
 ## Launch
 
@@ -96,6 +94,49 @@ production account: say what they do and get approval first.
 4. Create the customer's keys under the same path
    (`scripts/create_bedrock_customer_key.sh`, with
    `BEDROCK_KEY_CUSTOMER_PATH` set to the guard's `customer_path`).
+
+## Change limits at run time (no deploy)
+
+The guard reads `/bedrock-spend-guard/<name>/limits` (SSM) on every run, so a
+change applies within a minute:
+
+```bash
+G="python3 bedrock-customer-usage/scripts/bedrock_spend_guard.py --config guard.toml"
+$G --show-limits
+$G --set-limits '{"cap_usd": 250000}'            # stop line keeps its margin
+$G --set-limits '{"refresh": "monthly"}'         # or a number of days, or null
+$G --set-limits '{"window_end": "2027-03-07T00:00:00Z"}'
+$G --set-limits '{"alert_at_fraction": 0.9, "alert_usd_per_hour": 15000}'
+```
+
+Keys: `cap_usd`, `stop_at_usd`, `window_start`, `window_end`, `refresh`,
+`alert_at_fraction`, `alert_usd_per_hour`. An invalid change is refused and
+nothing is written. If the parameter is edited by hand into something invalid,
+the guard keeps the last good limits and the `bad-limits-or-price` alarm
+fires. To go back to the deployed values, write `{}` to the parameter.
+
+With `refresh`, the quota starts again every period from `window_start`
+(monthly keeps the day and time, UTC). With `auto_resume = true` the guard
+re-opens what it closed itself (detaches its deny policy, switches its own
+switched-off keys back on) once spend is under the stop line and inside the
+window again: after a refresh, or after the cap is raised.
+
+## Prices
+
+Each call is priced by its model, region and routing (global, or regional at
+the regional rate) from the AWS Price List, including long-context prices
+(prompt above `long_context_tokens`, 200,000 unless set) and 5-minute vs
+1-hour cache writes (the response body says which for some calls; the rest is
+charged at the 1-hour rate). A `[prices."<model>"]` entry replaces the Price
+List rate for that model, for a negotiated price. List price can be above what
+AWS bills under a discount, so the guard may stop early, never late.
+
+## Alerts
+
+`quota-used` (share of the period's quota at or above `alert_at_fraction`),
+`spend-per-hour` (last hour at or above `alert_usd_per_hour`),
+`stopped-customer`, `not-running`, `cannot-measure`, `errors`, and
+`bad-limits-or-price`. All go to the `--alarm-topic-arn` topic.
 
 ## After a stop
 
